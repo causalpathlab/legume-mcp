@@ -134,7 +134,7 @@ const END: &str = "<!-- legume init: end -->";
 /// `legume init`'s usage.
 pub const USAGE: &str = "\
 legume init [--project DIR] [--claude] [--codex] [--cursor] [--vscode]
-            [--gemini] [--antigravity] [--opencode]
+            [--gemini] [--antigravity] [--opencode] [--new-id]
 
 Connect this project to the agents that run the legume tools. The `legume`
 server and each legume tool on the PATH that serves MCP are listed in each
@@ -155,12 +155,19 @@ as they are, and in AGENTS.md and CLAUDE.md only the legume section is
 rewritten. The project is marked (.legume/), so the legume server keeps its
 records in results/ whichever subfolder an agent starts in. Not your home
 folder or /: every folder under them would be the project. Nothing is
-installed.";
+installed.
+
+The mark holds the project's id (.legume/id), made once: it names the
+project's folder on a cluster, so the project opened at another path, a
+synced folder on another machine, finds its runs there. A copy of the
+project keeps the id; --new-id gives this one a new id, and with it a new
+folder on a cluster (legume benchmark adopt links an earlier one).";
 
 /// `legume init ...` on the command line. A command line it cannot run is
 /// refused with exit code 2 ([`crate::command::usage`]).
 pub fn main(args: &[String], out: &mut dyn Write) -> Result<()> {
     let mut project = None;
+    let mut new_id = false;
     let mut named: Vec<&str> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -175,6 +182,7 @@ pub fn main(args: &[String], out: &mut dyn Write) -> Result<()> {
                 writeln!(out, "{USAGE}")?;
                 return Ok(());
             }
+            "--new-id" => new_id = true,
             flag => match AGENTS.iter().find(|a| a.flag == flag) {
                 Some(a) => named.push(a.name),
                 None => return Err(usage(format!("unknown argument {flag}"))),
@@ -199,7 +207,21 @@ pub fn main(args: &[String], out: &mut dyn Write) -> Result<()> {
         .filter(|a| named.is_empty() || named.contains(&a.name))
         .collect();
     let (servers, left) = servers();
-    connect(&project, &agents, &servers, &left, out)
+    // Given up first, readable or not, so marking the project makes the
+    // new one.
+    if new_id {
+        crate::project_id::forget(&project)?;
+    }
+    connect(&project, &agents, &servers, &left, out)?;
+    if new_id {
+        if let Some(id) = crate::project_id::id(&project)? {
+            writeln!(
+                out,
+                "New project id {id}: its runs on a cluster go to a new folder there"
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// The project connected to `agents`, with `servers` (and the tools `left`
@@ -300,15 +322,22 @@ fn connect(
 /// it from any subfolder an agent is started in.
 fn mark(project: &Path) -> Result<()> {
     let dir = project.join(crate::project::MARK);
-    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-        return Ok(());
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        std::fs::create_dir(&dir).with_context(|| format!("making {}", dir.display()))?;
+        write_readme(&dir)?;
     }
-    std::fs::create_dir(&dir).with_context(|| format!("making {}", dir.display()))?;
+    crate::project_id::ensure(project)?;
+    Ok(())
+}
+
+/// The mark's README.
+fn write_readme(dir: &Path) -> Result<()> {
     crate::project::write_fresh(
         &dir.join("README.md"),
         b"This folder marks the project for the legume tools (`legume init`): the\n\
           legume server keeps the project's records in results/ beside it,\n\
-          whichever subfolder an agent is started in.\n",
+          whichever subfolder an agent is started in. `id` names the project's\n\
+          folder on a cluster; `roots` lists the folders it was seen at.\n",
     )
 }
 

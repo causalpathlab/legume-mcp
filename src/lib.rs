@@ -73,6 +73,7 @@ mod session;
 #[cfg(all(feature = "sessions", unix))]
 pub use session::{SessionJob, Started};
 pub mod project;
+pub mod project_id;
 #[cfg(feature = "benchmark")]
 pub mod score;
 mod step;

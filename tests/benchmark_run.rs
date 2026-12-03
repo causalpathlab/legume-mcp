@@ -219,6 +219,134 @@ fn a_spec_is_planned_on_the_cluster_run_there_and_resumed() {
     assert_eq!(w.count("reused"), 4);
 }
 
+/// The one folder in the cluster's.
+fn cluster_folders(w: &World) -> Vec<String> {
+    let mut all: Vec<String> = std::fs::read_dir(w.cluster())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn a_run_resumes_through_the_link_to_its_old_folder_from_any_path() {
+    let w = World::new(MAKES_SIM).with_remote();
+    let o = w.run();
+    assert!(o.status.success(), "{}", said(&o));
+    let old = cluster_folders(&w);
+    assert_eq!(old.len(), 1, "{old:?}");
+    let bench = w.cluster().join(&old[0]).join("results/benchmarks/N1");
+    assert!(
+        !bench.join("runner.lease").exists(),
+        "the lease is given up"
+    );
+    // Marked: the project gets an id, and its folder there a link to the
+    // old one, through which every task is reused, keys and all.
+    std::fs::create_dir(w.project().join(".legume")).unwrap();
+    let o = w.run();
+    assert!(o.status.success(), "{}", said(&o));
+    let s = said(&o);
+    assert!(s.contains(&format!("now leads to {}", old[0])), "{s}");
+    assert!(s.contains("4 done before"), "{s}");
+    assert_eq!(w.log("sbatch.log").lines().count(), 2, "nothing went in");
+    let id = std::fs::read_to_string(w.project().join(".legume/id")).unwrap();
+    let new = format!("P1-{}", id.trim());
+    assert_eq!(cluster_folders(&w), {
+        let mut v = vec![old[0].clone(), new.clone()];
+        v.sort();
+        v
+    });
+    assert_eq!(
+        std::fs::read_link(w.cluster().join(&new)).unwrap(),
+        PathBuf::from(&old[0])
+    );
+    // The project moved (as on another machine): the same folder there.
+    let moved = w.root().join("elsewhere/P1");
+    std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    std::fs::rename(w.project(), &moved).unwrap();
+    let o = w
+        .command()
+        .current_dir(&moved)
+        .env("LEGUME_MCP_PROJECT", &moved)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", said(&o));
+    assert!(said(&o).contains("4 done before"), "{}", said(&o));
+    assert_eq!(w.log("sbatch.log").lines().count(), 2, "nothing went in");
+    assert_eq!(cluster_folders(&w).len(), 2);
+}
+
+/// This machine's name, as a lease says it.
+fn host() -> String {
+    let o = Command::new("hostname").output().unwrap();
+    String::from_utf8_lossy(&o.stdout)
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(64)
+        .collect()
+}
+
+/// A lease on the benchmark there of a runner on `host`, of machine id
+/// `machine`, as pid `pid`, whose heartbeat was `ago` seconds back.
+fn lease(w: &World, host: &str, machine: &str, pid: u32, ago: u64) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let folders = cluster_folders(w);
+    let bench = w.cluster().join(&folders[0]).join("results/benchmarks/N1");
+    std::fs::create_dir_all(&bench).unwrap();
+    std::fs::write(
+        bench.join("runner.lease"),
+        format!("T9\t{host}\t{machine}\t{pid}\t{}\n", now - ago),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_lease_left_by_a_runner_gone_from_here_or_gone_stale_is_taken_over() {
+    let w = World::new(MAKES_SIM).with_remote();
+    let o = w.run();
+    assert!(o.status.success(), "{}", said(&o));
+    // This machine's (its id kept beside remotes.toml), its pid gone:
+    // taken back without asking.
+    let machine = std::fs::read_to_string(w.remotes().with_file_name("machine")).unwrap();
+    lease(&w, &host(), machine.trim(), 999_999_999, 10);
+    let o = w.run();
+    assert!(o.status.success(), "{}", said(&o));
+    assert!(said(&o).contains("gone from this machine"), "{}", said(&o));
+    // Another machine of the same host name: its runner may be alive.
+    lease(&w, &host(), "0123456789abcdef", 999_999_999, 10);
+    let o = w.run();
+    assert_eq!(o.status.code(), Some(3), "{}", said(&o));
+    // Another machine's, stale: refused, then taken over when asked.
+    lease(&w, "HOST2", "0123456789abcdef", 42, 3600);
+    let o = w.run();
+    assert_eq!(o.status.code(), Some(3), "{}", said(&o));
+    let o = w
+        .legume(&[
+            "benchmark",
+            "run",
+            "spec.json",
+            "--on",
+            "REMOTE1",
+            "--take-over",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", said(&o));
+    assert!(
+        said(&o).contains("taking over N1 on REMOTE1 from pid 42 on HOST2"),
+        "{}",
+        said(&o)
+    );
+    assert!(said(&o).contains("4 done before"), "{}", said(&o));
+}
+
 #[test]
 fn a_failed_sim_fails_the_run_and_its_score_is_skipped() {
     let w = World::new("echo no >&2; exit 1").with_remote();
@@ -236,8 +364,9 @@ fn a_failed_sim_fails_the_run_and_its_score_is_skipped() {
 #[test]
 fn a_dropped_connection_is_tried_again() {
     let w = World::new(MAKES_SIM).with_remote();
-    // Calls: the plan, plan.json, the resume, then the first launch.
-    let o = w.command().env("FAKE_SSH_FAIL_AT", "4").output().unwrap();
+    // Calls: the project's folder, the lease, the plan, plan.json, the
+    // resume, then the first launch.
+    let o = w.command().env("FAKE_SSH_FAIL_AT", "6").output().unwrap();
     assert!(o.status.success(), "{}", said(&o));
     assert!(said(&o).contains("trying again"), "{}", said(&o));
     assert_eq!(w.count("done"), 4);

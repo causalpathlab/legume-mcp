@@ -18,7 +18,7 @@
 //! reply stays under [`REPLY_MAX`] bytes.
 
 use super::{bench_rel, edit, key, plan, remote, runner, spec, tools};
-use crate::command::{refuse, Exit};
+use crate::command::{refuse, usage, Exit};
 use crate::{Call, ToolSpec};
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -77,7 +77,7 @@ pub(crate) fn tools() -> Vec<ToolSpec> {
         .idempotent(),
         ToolSpec::new(
             "benchmark_start",
-            "Start a benchmark, in the background, returning at once: with `on`, on that cluster (`legume benchmark run SPEC --on REMOTE --detach`: it plans on a compute node, then runs each task as a Slurm array task); without `on`, on this machine (planned here, its tasks within the cores and memory the spec books; Linux only). The run goes on after this server ends. Tasks done in an earlier run are reused, so starting again resumes. A start that would rerun tasks an earlier run finished under another key (the spec changed their argv, inputs, tool or upstream) is refused in run.log before anything starts or is cancelled; benchmark_status shows it. Ask the person before passing `rerun_changed`, which runs them anew (earlier attempts are kept under tasks/.attempts). Follow it with benchmark_status, stop it with benchmark_stop. A start while its runner is alive is refused. A remote not in remotes.toml is refused with how to add it: ask the person.",
+            "Start a benchmark, in the background, returning at once: with `on`, on that cluster (`legume benchmark run SPEC --on REMOTE --detach`: it plans on a compute node, then runs each task as a Slurm array task); without `on`, on this machine (planned here, its tasks within the cores and memory the spec books; Linux only). The run goes on after this server ends. Tasks done in an earlier run are reused, so starting again resumes. A start that would rerun tasks an earlier run finished under another key (the spec changed their argv, inputs, tool or upstream) is refused in run.log before anything starts or is cancelled; benchmark_status shows it. Ask the person before passing `rerun_changed`, which runs them anew (earlier attempts are kept under tasks/.attempts). Follow it with benchmark_status, stop it with benchmark_stop. A start while its runner is alive is refused, here or (on a cluster) from another machine: a runner holds a lease on the benchmark's folder there, renewed at each poll. A remote not in remotes.toml is refused with how to add it: ask the person.",
             json!({
                 "type": "object",
                 "properties": {
@@ -87,6 +87,10 @@ pub(crate) fn tools() -> Vec<ToolSpec> {
                         "type": "boolean",
                         "description": "Run again the tasks an earlier run finished, or left queued, under another key; without it such a start is refused. Ask the person first.",
                     },
+                    "take_over": {
+                        "type": "boolean",
+                        "description": "With `on`: take over the benchmark's lease on the cluster from a runner whose heartbeat stopped (a machine that went down); without it such a start is refused in run.log. Ask the person first: a runner still alive elsewhere would submit the same tasks.",
+                    },
                 },
                 "required": ["spec"],
             }),
@@ -95,10 +99,10 @@ pub(crate) fn tools() -> Vec<ToolSpec> {
         .open_world(),
         ToolSpec::new(
             "benchmark_status",
-            "Where a benchmark stands, from results/benchmarks/<name>/: whether its runner is alive (or how it ended), its tasks by state (done, failed, skipped, running, pending), the latest failures, the head of summary.tsv once gathered, and the end of run.log. Without `name`, the benchmarks of the project.",
+            "Where a benchmark stands, from results/benchmarks/<name>/: whether its runner is alive (or how it ended), its tasks by state (done, failed, skipped, running, pending), the latest failures, the head of summary.tsv once gathered, and the end of run.log. Without `name`, the benchmarks of the project. With `on` (and `name`), read on that cluster instead, changing nothing there: who holds the benchmark's lease (a runner's host and pid, and its heartbeat's age, so a runner on another machine, or one gone, shows), and each stage's tasks by state (done, running, queued, failed, changed, not started). Use it when the run was started from another machine, or its runner.json here looks stale.",
             json!({
                 "type": "object",
-                "properties": { "name": name.clone() },
+                "properties": { "name": name.clone(), "on": on.clone() },
             }),
         )
         .read_only(),
@@ -121,10 +125,17 @@ pub(crate) fn call(name: &str, args: &Value, cx: &Call) -> Result<String> {
     let said = match name {
         "benchmark_plan" => plan_tool(&root()?, args, cx),
         "benchmark_start" => start(&root()?, args, cx),
-        "benchmark_status" => match args["name"].as_str() {
-            Some(n) => named(&root()?, n).map(|(rel, dir)| status_text(&rel, &dir)),
-            None => listed(&root()?),
-        },
+        "benchmark_status" => {
+            let on = args["on"].as_str().filter(|s| !s.is_empty());
+            match (args["name"].as_str(), on) {
+                (Some(n), Some(on)) => runner::kept_remote(on, None)
+                    .map_err(reworded)
+                    .and_then(|r| super::folder::remote_status(&root()?, &r, n)),
+                (Some(n), None) => local_status(&root()?, n),
+                (None, Some(_)) => Err(usage("`on` needs `name`, the benchmark's")),
+                (None, None) => listed(&root()?),
+            }
+        }
         "benchmark_stop" => {
             let n = args["name"]
                 .as_str()
@@ -141,7 +152,11 @@ pub(crate) fn call(name: &str, args: &Value, cx: &Call) -> Result<String> {
 /// ahead, and the run recorded.
 fn start(root: &Path, args: &Value, cx: &Call) -> Result<String> {
     let on = args["on"].as_str().filter(|s| !s.is_empty());
-    let rerun_changed = args["rerun_changed"].as_bool().unwrap_or(false);
+    let asked = runner::Asked {
+        rerun_changed: args["rerun_changed"].as_bool().unwrap_or(false),
+        take_over: args["take_over"].as_bool().unwrap_or(false),
+    };
+    let asked = asked.check(on)?;
     let given = given_spec(root, &args["spec"])?;
     reported(&given)?;
     let d = runner::Detach {
@@ -150,14 +165,14 @@ fn start(root: &Path, args: &Value, cx: &Call) -> Result<String> {
         spec: &given.spec,
         spec_key: &given.key,
         on,
-        rerun_changed,
+        asked,
     };
     let started = runner::detach(&d, None, &mut || keep(&given, cx)).map_err(reworded)?;
     // The driver script repeats the run in the foreground, from the
-    // project, skipped once it has gathered; a rerun of what changed was
-    // asked for this start only, so it is not repeated.
+    // project, skipped once it has gathered; a rerun of what changed, or
+    // a take-over, was asked for this start only, so it is not repeated.
     if let Some(p) = &cx.records {
-        let mut cmd = runner::run_command(&given.rel, on, false)?;
+        let mut cmd = runner::run_command(&given.rel, on, runner::Asked::default())?;
         if std::env::current_dir().ok().as_deref() != Some(root) {
             cmd.current_dir(root);
         }
@@ -217,6 +232,12 @@ fn reworded(e: anyhow::Error) -> anyhow::Error {
         }
         None => e,
     }
+}
+
+/// Where benchmark `name` of the project at `root` stands, from its
+/// folder here.
+pub(crate) fn local_status(root: &Path, name: &str) -> Result<String> {
+    named(root, name).map(|(rel, dir)| status_text(&rel, &dir))
 }
 
 /// Benchmark `name`'s folder, from the project and under `root`; refused

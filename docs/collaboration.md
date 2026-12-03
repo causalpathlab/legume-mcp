@@ -797,6 +797,7 @@ The result of exploring is **hypotheses**, not findings. Say so.
 | The day's slides: `report.pdf` (typeset by legume when built with `--features pdf`, nothing else to install) and `report.md`, figures in place, with the trail graph | New in legume-mcp 0.5.0 |
 | Recipes as MCP prompts on the `legume` server: `explore`, `triangulate` | New in legume-mcp 0.5.0 |
 | Benchmarks on a cluster, or on this machine, from the `legume` server: `benchmark_plan`, `benchmark_start`, `benchmark_status`, `benchmark_stop`, the prompt `benchmark` and section `benchmark` | New in legume-mcp 0.5.16, with `--features benchmark` |
+| A benchmark on a cluster from any machine: the project's folder there named for its id, a runner's lease (`take_over`), `benchmark_status` with `on`, `legume benchmark adopt` | New in legume-mcp 0.7.2, with `--features benchmark` |
 | `next` hints in results ("Next, if the person agrees"); tool annotations (read-only, writes, destructive) | New in legume-mcp 0.5.0; the job tools give them, each tool adds its own |
 | Testing on outside data (section 9): `plan` and data-beans `import` | Available with 0.5.0 |
 | lupin `decided_by` on labelling decisions | Available |
@@ -921,7 +922,19 @@ with `benchmark_status`, and stops it with `benchmark_stop` when the person
 asks. These tools are on the `legume` server when legume is built with
 `--features benchmark`. The same spec runs from a terminal: `legume
 benchmark plan SPEC`, `legume benchmark run SPEC [--on REMOTE] [--detach]`
-(without `--on`, on this machine), `legume benchmark stop NAME`.
+(without `--on`, on this machine), `legume benchmark stop NAME`, `legume
+benchmark status NAME [--on REMOTE]`.
+
+**From another machine.** On a cluster, the project's folder is named for
+its id (`.legume/id`, made by `legume init`), so the project opened at
+another path, a synced folder on another machine, resumes its runs there.
+A runner holds a lease on the benchmark's folder there: a second start,
+from anywhere, is refused while the lease is fresh, and one gone stale
+(a machine went down) is taken over only with `take_over` (`--take-over`),
+which the agent asks the person about first. `benchmark_status` with `on`
+reads the run there, writing nothing. `legume benchmark adopt --on REMOTE
+--from FOLDER` links an older folder of the project there, one named for
+its path on some machine, under its id.
 
 **Words.** A *task* is one run: a grid point, a replicate, a stage and one
 of its methods. A *method* is one way to do a stage; a stage without

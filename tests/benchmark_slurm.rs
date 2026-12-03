@@ -72,10 +72,15 @@ impl Cluster {
     }
 
     fn slurm_with(&self, shell: Shell, max_array: usize) -> Slurm {
+        self.slurm_site(shell, max_array, |_| {})
+    }
+
+    /// [`Self::slurm_with`], its site changed by `edit`.
+    fn slurm_site(&self, shell: Shell, max_array: usize, edit: impl FnOnce(&mut Site)) -> Slurm {
         let plan = self.root().join("plan.json");
         let doc = json!({"grace_secs": 1, "tasks": self.plan});
         std::fs::write(&plan, doc.to_string()).unwrap();
-        let site = Site {
+        let mut site = Site {
             legume: env!("CARGO_BIN_EXE_legume").into(),
             plan: plan.display().to_string(),
             slurm_dir: self.root().join("slurm").display().to_string(),
@@ -83,7 +88,9 @@ impl Cluster {
             partition: Some("PART1".into()),
             account: None,
             max_array,
+            heartbeat: String::new(),
         };
+        edit(&mut site);
         let tasks: Vec<Task> = serde_json::from_value(json!(self.plan)).unwrap();
         let mut s = Slurm::new(shell, site, tasks, 1);
         s.lost_after = Duration::from_millis(300);
@@ -278,6 +285,26 @@ fn a_timeout_and_a_stop_are_said_by_the_wrapper() {
     // Only the run's own array task, by its id: T2's own array job, its
     // timeout being another shape than T1's.
     assert_eq!(c.log("scancel.log").trim(), "102_0");
+}
+
+#[test]
+fn a_poll_beats_first_and_a_lease_lost_ends_the_polling() {
+    let mut c = Cluster::new();
+    let t = c.task("T1", "true", 1, 1.0, 30);
+    let beat = c.root().join("beat");
+    let shell = c.shell().with_env("FAKE_SLURM_HOLD", "1");
+    let mut s = c.slurm_site(shell, 100, |site| {
+        site.heartbeat = format!("echo b >> '{}'\n", beat.display());
+    });
+    s.launch(&launch(&[t])).unwrap();
+    assert!(s.poll().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(&beat).unwrap(), "b\n");
+    let shell = c.shell().with_env("FAKE_SLURM_HOLD", "1");
+    let mut s = c.slurm_site(shell, 100, |site| {
+        site.heartbeat = "echo @@lease-lost\n".into();
+    });
+    let e = s.poll().unwrap_err();
+    assert!(format!("{e}").contains("took over"), "{e}");
 }
 
 #[test]
