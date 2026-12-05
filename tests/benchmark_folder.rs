@@ -113,7 +113,7 @@ impl World {
 
     /// A lease on the benchmark there, of a runner on `host` whose last
     /// heartbeat was `ago` seconds back.
-    fn lease(&self, host: &str, ago: u64) {
+    fn lease(&self, machine: &str, ago: u64) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -121,7 +121,7 @@ impl World {
         std::fs::create_dir_all(self.bench()).unwrap();
         std::fs::write(
             self.bench().join("runner.lease"),
-            format!("T9\t{host}\tM9\t42\t{}\n", now - ago),
+            format!("T9\t{machine}\t42\t{}\n", now - ago),
         )
         .unwrap();
     }
@@ -150,7 +150,7 @@ fn a_run_is_refused_while_another_runner_holds_a_fresh_lease() {
     assert_eq!(w.log("srun.log"), "");
     assert_eq!(w.log("sbatch.log"), "");
     let lease = std::fs::read_to_string(w.bench().join("runner.lease")).unwrap();
-    assert!(lease.starts_with("T9\tHOST2\tM9\t42\t"), "{lease}");
+    assert!(lease.starts_with("T9\tHOST2\t42\t"), "{lease}");
 }
 
 /// The plan, run as a run runs it on the cluster (under `set -e`, its
@@ -317,6 +317,7 @@ fn a_status_on_the_cluster_counts_each_stage_and_changes_nothing() {
     assert!(o.status.success(), "{}", said(&o));
     let s = said(&o);
     assert!(s.contains("runner: pid 42 on HOST2, its heartbeat"), "{s}");
+    assert!(s.contains("(this machine is "), "{s}");
     let rows: Vec<Vec<&str>> = s
         .lines()
         .skip_while(|l| !l.starts_with("stage"))

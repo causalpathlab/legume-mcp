@@ -289,9 +289,10 @@ fn host() -> String {
         .collect()
 }
 
-/// A lease on the benchmark there of a runner on `host`, of machine id
-/// `machine`, as pid `pid`, whose heartbeat was `ago` seconds back.
-fn lease(w: &World, host: &str, machine: &str, pid: u32, ago: u64) {
+/// A lease on the benchmark there of a runner on the machine named
+/// `machine`, as pid `pid`, whose heartbeat was `ago` seconds
+/// back.
+fn lease(w: &World, machine: &str, pid: u32, ago: u64) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -301,7 +302,7 @@ fn lease(w: &World, host: &str, machine: &str, pid: u32, ago: u64) {
     std::fs::create_dir_all(&bench).unwrap();
     std::fs::write(
         bench.join("runner.lease"),
-        format!("T9\t{host}\t{machine}\t{pid}\t{}\n", now - ago),
+        format!("T9\t{machine}\t{pid}\t{}\n", now - ago),
     )
     .unwrap();
 }
@@ -311,19 +312,24 @@ fn a_lease_left_by_a_runner_gone_from_here_or_gone_stale_is_taken_over() {
     let w = World::new(MAKES_SIM).with_remote();
     let o = w.run();
     assert!(o.status.success(), "{}", said(&o));
-    // This machine's (its id kept beside remotes.toml), its pid gone:
-    // taken back without asking.
-    let machine = std::fs::read_to_string(w.remotes().with_file_name("machine")).unwrap();
-    lease(&w, &host(), machine.trim(), 999_999_999, 10);
+    // This machine (the key of its host name and the id kept beside
+    // remotes.toml), its pid gone: taken back without asking.
+    let id = std::fs::read_to_string(w.remotes().with_file_name("machine")).unwrap();
+    let here = |host: &str, id: &str| legume_mcp::benchmark::key::machine(host, id.trim());
+    lease(&w, &here(&host(), &id), 999_999_999, 10);
     let o = w.run();
     assert!(o.status.success(), "{}", said(&o));
     assert!(said(&o).contains("gone from this machine"), "{}", said(&o));
-    // Another machine of the same host name: its runner may be alive.
-    lease(&w, &host(), "0123456789abcdef", 999_999_999, 10);
-    let o = w.run();
-    assert_eq!(o.status.code(), Some(3), "{}", said(&o));
+    // Another machine of the same host name, or of the same id (a home
+    // folder shared): its runner may be alive there.
+    for other in [here(&host(), "0123456789abcdef"), here("HOST2", &id)] {
+        lease(&w, &other, 999_999_999, 10);
+        let o = w.run();
+        assert_eq!(o.status.code(), Some(3), "{}", said(&o));
+        assert!(said(&o).contains("this machine is"), "{}", said(&o));
+    }
     // Another machine's, stale: refused, then taken over when asked.
-    lease(&w, "HOST2", "0123456789abcdef", 42, 3600);
+    lease(&w, "HOST2", 42, 3600);
     let o = w.run();
     assert_eq!(o.status.code(), Some(3), "{}", said(&o));
     let o = w
@@ -364,10 +370,14 @@ fn a_failed_sim_fails_the_run_and_its_score_is_skipped() {
 #[test]
 fn a_dropped_connection_is_tried_again() {
     let w = World::new(MAKES_SIM).with_remote();
-    // Calls: the project's folder, the lease, the plan, plan.json, the
-    // resume, then the first launch.
-    let o = w.command().env("FAKE_SSH_FAIL_AT", "6").output().unwrap();
+    // The connection drops as the first array jobs are submitted.
+    let o = w
+        .command()
+        .env("FAKE_SSH_FAIL_ON", "sbatch --parsable")
+        .output()
+        .unwrap();
     assert!(o.status.success(), "{}", said(&o));
+    assert!(w.state().join("ssh.failed").exists(), "it dropped");
     assert!(said(&o).contains("trying again"), "{}", said(&o));
     assert_eq!(w.count("done"), 4);
 }

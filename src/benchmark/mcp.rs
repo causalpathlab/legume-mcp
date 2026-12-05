@@ -99,7 +99,7 @@ pub(crate) fn tools() -> Vec<ToolSpec> {
         .open_world(),
         ToolSpec::new(
             "benchmark_status",
-            "Where a benchmark stands, from results/benchmarks/<name>/: whether its runner is alive (or how it ended), its tasks by state (done, failed, skipped, running, pending), the latest failures, the head of summary.tsv once gathered, and the end of run.log. Without `name`, the benchmarks of the project. With `on` (and `name`), read on that cluster instead, changing nothing there: who holds the benchmark's lease (a runner's host and pid, and its heartbeat's age, so a runner on another machine, or one gone, shows), and each stage's tasks by state (done, running, queued, failed, changed, not started). Use it when the run was started from another machine, or its runner.json here looks stale.",
+            "Where a benchmark stands, from results/benchmarks/<name>/: whether its runner is alive (or how it ended), its tasks by state (done, failed, skipped, running, pending), the latest failures, the head of summary.tsv once gathered, and the end of run.log. Without `name`, the benchmarks of the project. With `on` (and `name`), read on that cluster instead, changing nothing there: who holds the benchmark's lease (a runner's machine, by a pseudonym, and pid, and its heartbeat's age, so a runner on another machine, or one gone, shows), and each stage's tasks by state (done, running, queued, failed, changed, not started). Use it when the run was started from another machine, or its runner.json here looks stale.",
             json!({
                 "type": "object",
                 "properties": { "name": name.clone(), "on": on.clone() },

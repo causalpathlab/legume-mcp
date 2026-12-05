@@ -4,7 +4,7 @@
 //! another path (a synced folder on another machine) finds its runs there.
 //!
 //! A copy of the project carries the id too, and would share that folder.
-//! `.legume/roots` lists the folders the project was seen at; a folder not
+//! `.legume/roots` (kept off git) lists the folders the project was seen at; a folder not
 //! listed is a new place, unless a listed one is on this machine with the
 //! same id, and is not this one: then this is a copy ([`Seen::Copy`]), and
 //! `legume init --new-id` gives it its own.
@@ -164,9 +164,13 @@ fn roots(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The folders, this machine's paths, written, and named in the mark's
+/// `.gitignore` (beside what else is there), so they stay off git while
+/// the id goes with the project.
 fn write_roots(root: &Path, all: &[PathBuf]) -> Result<()> {
     let text: String = all.iter().map(|p| format!("{}\n", p.display())).collect();
-    crate::project::write_fresh(&root.join(MARK).join(ROOTS_FILE), text.as_bytes())
+    crate::project::write_fresh(&root.join(MARK).join(ROOTS_FILE), text.as_bytes())?;
+    crate::init::ignore_in(&root.join(MARK), ROOTS_FILE)
 }
 
 /// A new id (or token): random, from the system's hasher seeds, the time and this
@@ -202,15 +206,26 @@ mod tests {
         assert_eq!(seen(d.path(), &made).unwrap(), Seen::Known);
         let again = renew(d.path()).unwrap();
         assert_ne!(again, made);
-        assert_eq!(id(d.path()).unwrap(), Some(again));
+        assert_eq!(id(d.path()).unwrap().as_ref(), Some(&again));
         let names: Vec<_> = std::fs::read_dir(d.path().join(MARK))
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert!(
-            names.iter().all(|n| n == ID_FILE || n == ROOTS_FILE),
+            names
+                .iter()
+                .all(|n| n == ID_FILE || n == ROOTS_FILE || n == ".gitignore"),
             "no part left: {names:?}"
         );
+        // The folders, this machine's paths, are kept out of git; the id,
+        // which goes with the project, is not; what else is kept there
+        // stays.
+        let ignore = d.path().join(MARK).join(".gitignore");
+        assert_eq!(std::fs::read_to_string(&ignore).unwrap(), "roots\n");
+        std::fs::write(&ignore, "OTHER1").unwrap();
+        seen(d.path(), &again).unwrap();
+        renew(d.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(&ignore).unwrap(), "OTHER1\nroots\n");
     }
 
     #[test]

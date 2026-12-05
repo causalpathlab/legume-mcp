@@ -63,6 +63,15 @@ pub fn key(bytes: &[u8]) -> String {
     h.hex()
 }
 
+/// The name of the machine whose host is named `host` and whose random
+/// id is `id`: the [`key`] of both, so it says nothing of either, the
+/// host's name up to its first `.` (the network's domain, `.local` or
+/// `.lan`, comes and goes).
+pub fn machine(host: &str, id: &str) -> String {
+    let host = host.split('.').next().unwrap_or(host);
+    key(format!("{host}\n{id}").as_bytes())
+}
+
 /// `v` as compact JSON with every object's keys sorted by their bytes.
 pub fn canonical(v: &Value) -> String {
     let mut out = String::new();

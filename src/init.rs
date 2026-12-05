@@ -662,7 +662,12 @@ fn quiet(cmd: &mut std::process::Command) -> bool {
 /// `dir`, beside whatever the user keeps there: Claude Code ignores the
 /// file for git only when it writes the file itself.
 fn ignore_local(dir: &Path) -> Result<()> {
-    let name = CLAUDE_LOCAL.rsplit('/').next().unwrap_or(CLAUDE_LOCAL);
+    ignore_in(dir, CLAUDE_LOCAL.rsplit('/').next().unwrap_or(CLAUDE_LOCAL))
+}
+
+/// `name` listed in the `.gitignore` of folder `dir`, beside what else is
+/// there, when it is not already.
+pub(crate) fn ignore_in(dir: &Path, name: &str) -> Result<()> {
     let path = dir.join(".gitignore");
     let mut text = read_own_text(&path)?.unwrap_or_default();
     if text.lines().any(|l| l.trim() == name) {

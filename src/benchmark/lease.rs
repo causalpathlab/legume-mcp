@@ -11,7 +11,8 @@
 //!   Slurm jobs for the folder the link leads to, so the jobs and task
 //!   keys of a run made under the old name are its own.
 //! - **Lease.** `runner.lease` in the benchmark's folder there: one line,
-//!   the runner's token, host, machine id ([`machine`]), pid, and the
+//!   the runner's token, its machine's name ([`here`]: nothing of
+//!   the machine's name or the person goes to the cluster), pid, and the
 //!   cluster's time at its last heartbeat. A runner takes it before
 //!   planning, renews it while the plan waits and at each poll, and
 //!   removes it at its end, each under the same lock. A start is refused
@@ -160,8 +161,8 @@ pub(crate) fn parse_found(out: &str) -> Result<Option<Found>> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Lease {
     pub(crate) token: String,
-    pub(crate) host: String,
-    /// The runner's machine id, [`NO_MACHINE`] when it had none.
+    /// The runner's machine, as [`here`] names it; [`NO_MACHINE`] when it
+    /// had none, or an earlier build wrote the lease.
     pub(crate) machine: String,
     pub(crate) pid: u32,
     /// Its last heartbeat, the cluster's time in seconds since 1970.
@@ -170,16 +171,33 @@ pub(crate) struct Lease {
 
 impl Lease {
     /// The lease a file's `text` holds.
+    /// An earlier build's line (its host's name and machine id in place
+    /// of the machine) is read too, its machine not known.
     pub(crate) fn parse(text: &str) -> Option<Lease> {
-        let mut w = text.trim().split('\t');
-        let lease = Lease {
-            token: w.next()?.to_string(),
-            host: w.next()?.to_string(),
-            machine: w.next()?.to_string(),
-            pid: w.next()?.parse().ok()?,
-            at: w.next()?.parse().ok()?,
+        let w: Vec<&str> = text.trim().split('\t').collect();
+        let (token, machine, pid, at) = match w[..] {
+            [t, m, p, a] => (t, m, p, a),
+            [t, _, _, p, a] => (t, NO_MACHINE, p, a),
+            _ => return None,
         };
-        (w.next().is_none() && !lease.token.is_empty()).then_some(lease)
+        if token.is_empty() {
+            return None;
+        }
+        Some(Lease {
+            token: token.to_string(),
+            machine: machine.to_string(),
+            pid: pid.parse().ok()?,
+            at: at.parse().ok()?,
+        })
+    }
+
+    /// Whose its machine is, to this machine of name `here`: this one, or
+    /// another, said beside this one's pseudonym.
+    pub(crate) fn whose(&self, here: Option<&str>) -> String {
+        match here {
+            Some(h) if h == self.machine => "this machine".into(),
+            _ => format!("this machine is {}", said_as(here.unwrap_or(NO_MACHINE))),
+        }
     }
 
     /// How it is said: who holds it, and its heartbeat's age at `now`.
@@ -187,7 +205,7 @@ impl Lease {
         format!(
             "pid {} on {}, its heartbeat {} ago",
             self.pid,
-            self.host,
+            said_as(&self.machine),
             ago(now.saturating_sub(self.at))
         )
     }
@@ -203,18 +221,19 @@ pub(crate) fn ago(secs: u64) -> String {
     }
 }
 
-/// What a lease says for a runner on a machine with no id.
+/// What a lease says for a runner on a machine with no name.
 pub(crate) const NO_MACHINE: &str = "-";
 
 /// Whether a start may take benchmark `name`'s lease on `on`, held as
 /// `held` (empty for none) at the cluster's time `now`, from this machine
-/// `here`, its host and id (none: its id not known), where `alive` says
-/// whether a pid runs, and `take_over` asked: what it says as it takes
-/// it, or the refusal.
+/// of pseudonym `here` (none: not known), where `alive` says whether a
+/// pid runs, and `take_over` asked: what it says as it takes it, or the
+/// refusal, which names this machine so the person can tell it from
+/// another.
 pub(crate) fn may_take(
     held: &str,
     now: u64,
-    here: Option<(&str, &str)>,
+    here: Option<&str>,
     alive: &dyn Fn(u32) -> bool,
     take_over: bool,
     name: &str,
@@ -235,20 +254,18 @@ pub(crate) fn may_take(
             )))
         };
     };
-    // The runner was here only when both match: hosts' names repeat
-    // (laptops of one make, containers), and machines that share a home
-    // folder over the network share the id kept in it.
-    if here.is_some_and(|(host, id)| host == l.host && id == l.machine) && !alive(l.pid) {
+    if here.is_some_and(|h| h == l.machine) && !alive(l.pid) {
         return Ok(Some(format!(
             "taking over {name} on {on} from pid {}, gone from this machine",
             l.pid
         )));
     }
+    let this = l.whose(here);
     let age = now.saturating_sub(l.at);
     if age < STALE_SECS {
         return Err(refuse(format!(
-            "{name} on {on} is run by {}: two runners would submit its tasks twice. \
-             Stop it there (legume benchmark stop {name}) or wait for it to end",
+            "{name} on {on} is run by {} ({this}): two runners would submit its tasks \
+             twice. Stop it there (legume benchmark stop {name}) or wait for it to end",
             l.said(now)
         )));
     }
@@ -259,42 +276,45 @@ pub(crate) fn may_take(
         )));
     }
     Err(refuse(format!(
-        "{name} on {on} was run by {}, no heartbeat for {} minutes. If that runner is \
-         gone, run with --take-over (benchmark_start's take_over) to take it over",
+        "{name} on {on} was run by {} ({this}), no heartbeat for {} minutes. If that \
+         runner is gone, run with --take-over (benchmark_start's take_over) to take it over",
         l.said(now),
         STALE_SECS / 60
     )))
 }
 
-/// The lines that take the lock on the lease file `$f`, a folder only one
-/// holder makes at a time, trying for a few seconds: `$locked` says
-/// whether they did. One left by a holder that died is cleared after a
+/// The lines that run `body` under the lock on the lease file `$f`, or
+/// `busy` when it stays another's: the lock is a folder only one holder
+/// makes at a time, tried for a few seconds, and given back only by the
+/// one that took it. One left by a holder that died is cleared after a
 /// minute.
-const LOCK: &str = "locked=0\nfor i in 1 2 3 4 5; do \
-     if mkdir -- \"$f.d\" 2> /dev/null; then locked=1; break; fi; \
-     find \"$f.d\" -maxdepth 0 -mmin +1 -exec rmdir {} \\; 2> /dev/null || true; sleep 1; done\n";
-
-/// The line that gives the lock back.
-const UNLOCK: &str = "rmdir -- \"$f.d\" 2> /dev/null || true\n";
+fn locked(body: &str, busy: &str) -> String {
+    format!(
+        "locked=0\nfor i in 1 2 3 4 5; do \
+         if mkdir -- \"$f.d\" 2> /dev/null; then locked=1; break; fi; \
+         find \"$f.d\" -maxdepth 0 -mmin +1 -exec rmdir {{}} \\; 2> /dev/null || true; \
+         [ $i = 5 ] || sleep 1; done\n\
+         if [ $locked = 1 ]; then\n{body}\nrmdir -- \"$f.d\" 2> /dev/null || true\n\
+         else\n{busy}\nfi\n"
+    )
+}
 
 /// This runner's lease on a benchmark's folder there.
 pub(crate) struct Held {
     /// The lease's file there.
     file: String,
     token: String,
-    host: String,
     machine: String,
 }
 
 impl Held {
     /// A new lease on the benchmark at `bench` there, for this runner on
-    /// `host`, of id `machine`.
-    pub(crate) fn new(bench: &str, host: &str, machine: Option<&str>) -> Held {
+    /// the machine of pseudonym `here`.
+    pub(crate) fn new(bench: &str, here: Option<&str>) -> Held {
         Held {
             file: format!("{bench}/{LEASE_FILE}"),
             token: crate::project_id::fresh(),
-            host: host.to_string(),
-            machine: machine.unwrap_or(NO_MACHINE).to_string(),
+            machine: here.unwrap_or(NO_MACHINE).to_string(),
         }
     }
 
@@ -302,9 +322,8 @@ impl Held {
     /// `$f`.
     fn write(&self) -> String {
         format!(
-            "printf '%s\\t%s\\t%s\\t%s\\t%s\\n' {} {} {} {} \"$(date +%s)\" > \"$f.$$\" && mv -f -- \"$f.$$\" \"$f\"",
+            "printf '%s\\t%s\\t%s\\t%s\\n' {} {} {} \"$(date +%s)\" > \"$f.$$\" && mv -f -- \"$f.$$\" \"$f\"",
             quote(&self.token),
-            quote(&self.host),
             quote(&self.machine),
             std::process::id()
         )
@@ -324,18 +343,24 @@ impl Held {
     pub(crate) fn take(&self, shell: &Shell, held: &str, name: &str) -> Result<()> {
         // The lock guards the compare and the write, as it guards each
         // heartbeat's.
-        let script = format!(
-            "f={}\nmkdir -p -- \"$(dirname -- \"$f\")\"\n{LOCK}\
-             if [ $locked = 0 ]; then echo @@busy; exit 0; fi\n\
-             if [ \"$(cat -- \"$f\" 2> /dev/null)\" = {} ]; then {} && echo @@held; \
-             else echo @@moved; fi\n{UNLOCK}",
-            quote(&self.file),
+        let body = format!(
+            "if [ \"$(cat -- \"$f\" 2> /dev/null)\" = {} ]; then {} && echo @@held; \
+             else echo @@moved; fi",
             quote(held.trim_end_matches('\n')),
             self.write()
+        );
+        let script = format!(
+            "f={}\nmkdir -p -- \"$(dirname -- \"$f\")\"\n{}",
+            quote(&self.file),
+            locked(&body, "echo @@busy")
         );
         let said = shell.check(&script, "taking the benchmark's lease on the cluster")?;
         match said.trim() {
             "@@held" => Ok(()),
+            "@@busy" => Err(refuse(format!(
+                "the lease of {name} on the cluster is locked (by a start or a runner right now, \
+                 or one that died, whose lock clears in a minute); run again in a minute"
+            ))),
             _ => Err(refuse(format!(
                 "another start of {name} took its lease on the cluster at this moment; \
                  run again to see who holds it"
@@ -345,17 +370,18 @@ impl Held {
 
     /// The lines a poll runs first: the heartbeat, when the lease is still
     /// this runner's, else [`LOST_MARK`]; under the lock, so it never
-    /// writes over a take-over. While another holds the lock it tries
-    /// once only, and leaves it to the next beat.
+    /// writes over a take-over, and waits a few seconds for it, so a
+    /// take-over that holds it at that moment is seen in this beat. Only a
+    /// lock that outlasts the wait (left by a holder that died, cleared
+    /// after a minute) leaves the beat to the next; while it is there, no
+    /// one can take the lease.
     pub(crate) fn heartbeat(&self) -> String {
-        format!(
-            "f={}\nif mkdir -- \"$f.d\" 2> /dev/null; then \
-             if {}; then {}; else echo {LOST_MARK}; fi\n{UNLOCK}\
-             else find \"$f.d\" -maxdepth 0 -mmin +1 -exec rmdir {{}} \\; 2> /dev/null || true; fi\n",
-            quote(&self.file),
+        let body = format!(
+            "if {}; then {}; else echo {LOST_MARK}; fi",
             self.ours(),
             self.write()
-        )
+        );
+        format!("f={}\n{}", quote(&self.file), locked(&body, ":"))
     }
 
     /// `command` run with the heartbeat beside it every `every` seconds,
@@ -384,13 +410,18 @@ impl Held {
         )
     }
 
-    /// The lease given up, when it is still this runner's.
+    /// The lease given up, when it is still this runner's, under the lock;
+    /// when the lock stays another's, nothing is touched, and the lease,
+    /// no longer renewed, goes stale.
     pub(crate) fn release(&self, shell: &Shell) -> Result<()> {
         shell.check(
             &format!(
-                "f={}\n{LOCK}if {}; then rm -f -- \"$f\"; fi\n{UNLOCK}",
+                "f={}\n{}",
                 quote(&self.file),
-                self.ours()
+                locked(
+                    &format!("if {}; then rm -f -- \"$f\"; fi", self.ours()),
+                    ":"
+                )
             ),
             "giving up the benchmark's lease on the cluster",
         )?;
@@ -413,9 +444,11 @@ impl std::fmt::Display for LeaseLost {
 
 impl std::error::Error for LeaseLost {}
 
-/// This machine's name, as a lease says it: letters, digits, `.`, `_`
-/// and `-` only.
-pub(crate) fn host() -> String {
+/// This machine's name, as the system has it: letters, digits, `.`, `_`
+/// and `-` only. Never sent anywhere; only [`here`]'s seed, which keeps
+/// it up to its first `.` (the network's domain, `.local` or `.lan`,
+/// comes and goes).
+fn host() -> String {
     let mut buf = [0u8; 256];
     // SAFETY: the buffer is as long as said.
     let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
@@ -432,9 +465,50 @@ pub(crate) fn host() -> String {
     }
 }
 
-/// This machine's id, a random one kept beside `remotes.toml` (made at
-/// its first run on a cluster): none when there is no config folder.
-pub(crate) fn machine() -> Option<String> {
+/// This machine as a lease names it: the key ([`super::key::key`], 128
+/// bits, compared whole) of its host's name and a random id kept beside
+/// `remotes.toml` (made at its first run on a cluster), so it says
+/// nothing of either; said as a pseudonym of it ([`said_as`]). Hosts'
+/// names repeat (laptops of one make, containers), and machines that
+/// share a home folder share the id; together they tell machines apart.
+/// None when there is no config folder.
+pub(crate) fn here() -> Option<String> {
+    machine().map(|id| super::key::machine(&host(), &id))
+}
+
+/// Words a machine's pseudonym ([`said_as`]) is made of.
+const ADJECTIVES: [&str; 32] = [
+    "amber", "brisk", "calm", "deft", "eager", "fair", "gentle", "hardy", "keen", "lively",
+    "mellow", "nimble", "olive", "plain", "quiet", "rapid", "steady", "tidy", "upbeat", "vivid",
+    "warm", "young", "bold", "clear", "dusky", "early", "fresh", "grand", "jolly", "lucid",
+    "merry", "noble",
+];
+const NOUNS: [&str; 32] = [
+    "otter", "heron", "maple", "cedar", "finch", "badger", "comet", "delta", "ember", "fern",
+    "garnet", "harbor", "iris", "juniper", "kestrel", "lagoon", "meadow", "nectar", "orchid",
+    "pebble", "quartz", "raven", "sparrow", "thistle", "willow", "yarrow", "aspen", "birch",
+    "canyon", "dune", "glacier", "summit",
+];
+
+/// How the machine named `machine` ([`here`]) is said: a pseudonym of it,
+/// two words and four hex digits, the same for the same machine; a name
+/// that is not a key (one not known), as it is.
+pub(crate) fn said_as(machine: &str) -> String {
+    let Ok(k) = u128::from_str_radix(machine, 16) else {
+        return machine.to_string();
+    };
+    let word = |list: &[&'static str; 32], at: u32| list[((k >> at) & 31) as usize];
+    format!(
+        "{}-{}-{:04x}",
+        word(&ADJECTIVES, 0),
+        word(&NOUNS, 5),
+        (k >> 10) & 0xffff
+    )
+}
+
+/// This machine's random id, kept beside `remotes.toml`: none when there
+/// is no config folder.
+fn machine() -> Option<String> {
     let file = super::remote::config_file()?.parent()?.join("machine");
     let read = || {
         std::fs::read_to_string(&file)
@@ -473,7 +547,7 @@ mod tests {
         may_take(
             held,
             NOW,
-            Some(("HOST1", "M1")),
+            Some("M1"),
             &|_| alive,
             take_over,
             "N1",
@@ -482,11 +556,7 @@ mod tests {
     }
 
     fn line(machine: &str, at: u64) -> String {
-        line_on("HOST2", machine, at)
-    }
-
-    fn line_on(host: &str, machine: &str, at: u64) -> String {
-        format!("T1\t{host}\t{machine}\t42\t{at}")
+        format!("T1\t{machine}\t42\t{at}")
     }
 
     #[test]
@@ -510,48 +580,93 @@ mod tests {
         assert_eq!(take("", true, false).unwrap(), None, "none held");
         let fresh = line("M2", NOW - 60);
         for over in [false, true] {
-            let e = take(&fresh, true, over).unwrap_err();
-            assert!(format!("{e}").contains("pid 42 on HOST2"), "{e}");
+            let e = format!("{}", take(&fresh, true, over).unwrap_err());
+            assert!(e.contains("pid 42 on M2"), "{e}");
+            assert!(e.contains("this machine is M1"), "{e}");
         }
         let stale = line("M2", NOW - STALE_SECS - 1);
         let e = take(&stale, true, false).unwrap_err();
         assert!(format!("{e}").contains("--take-over"), "{e}");
         assert!(take(&stale, true, true).unwrap().is_some());
         // This machine's, its pid gone: taken back, fresh or not.
-        let here = line_on("HOST1", "M1", NOW);
+        let here = line("M1", NOW);
         assert!(take(&here, false, false).unwrap().is_some());
         assert!(take(&here, true, false).is_err());
-        // Another machine's of the same host name, or of none: not.
-        assert!(take(&line_on("HOST1", "M2", NOW), false, false).is_err());
-        assert!(take(&line_on("HOST1", NO_MACHINE, NOW), false, false).is_err());
-        // Of the same machine id on another host (a home folder shared
-        // over the network): its runner may be alive there.
-        assert!(take(&line("M1", NOW), false, false).is_err());
+        // Another machine's, or of none known: not.
+        assert!(take(&line("M2", NOW), false, false).is_err());
+        assert!(take(&line(NO_MACHINE, NOW), false, false).is_err());
         let unknown = may_take(&here, NOW, None, &|_| false, false, "N1", "R1");
-        assert!(unknown.is_err(), "this machine's id not known");
+        assert!(unknown.is_err(), "this machine's name not known");
         // One that cannot be read: only when asked.
         assert!(take("garbage", true, false).is_err());
         assert!(take("garbage", true, true).unwrap().is_some());
     }
 
     #[test]
+    fn a_machine_is_named_by_a_pseudonym_of_its_host_and_id() {
+        let a = crate::benchmark::key::machine("HOST1", "0123456789abcdef");
+        assert_eq!(
+            a,
+            crate::benchmark::key::machine("HOST1", "0123456789abcdef")
+        );
+        // Machines that share a home folder share the id; their hosts
+        // differ, and so do their names.
+        assert_ne!(
+            a,
+            crate::benchmark::key::machine("HOST2", "0123456789abcdef")
+        );
+        // Hosts' names repeat; their ids do not.
+        assert_ne!(
+            a,
+            crate::benchmark::key::machine("HOST1", "fedcba9876543210")
+        );
+        assert!(!a.contains("HOST1") && !a.contains("0123"), "{a}");
+        // Compared whole (128 bits), said by a pseudonym of it.
+        assert!(
+            a.len() == 32 && a.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{a}"
+        );
+        assert_eq!(said_as(&a).split('-').count(), 3, "{}", said_as(&a));
+        assert_eq!(said_as("M1"), "M1");
+        let parts: Vec<String> = said_as(&a).split('-').map(String::from).collect();
+        assert!(ADJECTIVES.contains(&parts[0].as_str()) && NOUNS.contains(&parts[1].as_str()));
+        assert!(parts[2].len() == 4 && parts[2].bytes().all(|b| b.is_ascii_hexdigit()));
+        // Spread: many machines, few repeats.
+        let names: std::collections::HashSet<String> = (0..1000)
+            .map(|i| {
+                said_as(&crate::benchmark::key::machine(
+                    &format!("H{i}"),
+                    "0123456789abcdef",
+                ))
+            })
+            .collect();
+        assert_eq!(names.len(), 1000);
+        // The host's name as the network has it, or not: one machine.
+        for h in ["HOST1.local", "HOST1.lan", "HOST1.example.org"] {
+            assert_eq!(
+                crate::benchmark::key::machine(h, "0123456789abcdef"),
+                a,
+                "{h}"
+            );
+        }
+    }
+
+    #[test]
     fn a_lease_reads_back_as_written_and_nothing_else_reads() {
         let l = Lease::parse(&format!("{}\n", line("M1", 7))).unwrap();
         assert_eq!(
-            (
-                l.token.as_str(),
-                l.host.as_str(),
-                l.machine.as_str(),
-                l.pid,
-                l.at
-            ),
-            ("T1", "HOST2", "M1", 42, 7)
+            (l.token.as_str(), l.machine.as_str(), l.pid, l.at),
+            ("T1", "M1", 42, 7)
         );
+        // An earlier build's line (host and machine id): read, its machine
+        // not known, so never taken back without asking.
+        let old = Lease::parse("T1\tHOST1\tM1\t42\t7\n").unwrap();
+        assert_eq!((old.machine.as_str(), old.pid, old.at), (NO_MACHINE, 42, 7));
         for bad in [
-            "T1\tHOST1\tM1\t42",
-            "T1\tHOST1\tM1\tx\t7",
-            "T1\tHOST1\tM1\t42\t7\tmore",
-            "\tH\tM\t1\t2",
+            "T1\tM1\t42",
+            "T1\tM1\tx\t7",
+            "T1\tH\tM1\t42\t7\tmore",
+            "\tM\t1\t2",
         ] {
             assert_eq!(Lease::parse(bad), None, "{bad:?}");
         }
@@ -567,13 +682,13 @@ mod tests {
 
     #[test]
     fn what_the_cluster_says_of_the_folder_is_read() {
-        let f = parse_found("@@linked\n@@real P1-old\n@@now 12\n@@lease\nT1\tH\tM\t1\t2\n")
+        let f = parse_found("@@linked\n@@real P1-old\n@@now 12\n@@lease\nT1\tM\t1\t2\n")
             .unwrap()
             .unwrap();
         assert!(f.linked && !f.other);
         assert_eq!(
             (f.real.as_str(), f.now, f.lease.as_str()),
-            ("P1-old", 12, "T1\tH\tM\t1\t2")
+            ("P1-old", 12, "T1\tM\t1\t2")
         );
         assert_eq!(parse_found("@@none\n").unwrap(), None);
         assert!(parse_found("bash: oops\n").is_err());
@@ -614,17 +729,17 @@ mod tests {
         assert_eq!(found.real, "P1-OLD1");
         assert_eq!(found.lease, "");
         let bench = format!("{folder}/P1-ID1/{rel}");
-        let held = Held::new(&bench, "HOST1", Some("M1"));
+        let held = Held::new(&bench, Some("M1"));
         held.take(&shell, &found.lease, "N1").unwrap();
         let file = d.path().join("P1-OLD1").join(rel).join(LEASE_FILE);
         let text = std::fs::read_to_string(&file).unwrap();
         let lease = Lease::parse(&text).unwrap();
         assert_eq!(
-            (lease.host.as_str(), lease.machine.as_str(), lease.pid),
-            ("HOST1", "M1", std::process::id())
+            (lease.machine.as_str(), lease.pid),
+            ("M1", std::process::id())
         );
         // A second start that read the lease as empty is refused.
-        let other = Held::new(&bench, "HOST2", None);
+        let other = Held::new(&bench, None);
         assert!(other.take(&shell, "", "N1").is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
         // The heartbeat renews it, and says when it is lost.
@@ -675,7 +790,7 @@ mod tests {
     fn held_here(d: &Path) -> (Held, std::path::PathBuf, Shell) {
         let bench = d.join("B1");
         std::fs::create_dir_all(&bench).unwrap();
-        let held = Held::new(&bench.display().to_string(), "HOST1", Some("M1"));
+        let held = Held::new(&bench.display().to_string(), Some("M1"));
         let shell = Shell::local();
         held.take(&shell, "", "N1").unwrap();
         (held, bench.join(LEASE_FILE), shell)
@@ -686,17 +801,32 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (held, file, shell) = held_here(d.path());
         let before = std::fs::read_to_string(&file).unwrap();
-        // Another holds the lock (a take-over between its compare and its
-        // write): the heartbeat writes nothing, and says nothing lost.
         let lock = d.path().join("B1").join(format!("{LEASE_FILE}.d"));
+        // A take-over holds the lock as the beat comes, then takes the
+        // lease: the beat waits for it, and says the lease is lost in that
+        // very beat, not the next.
         std::fs::create_dir(&lock).unwrap();
-        std::fs::write(&file, "T2\tHOST2\tM2\t7\t1\n").unwrap();
+        let taking = {
+            let (lock, file) = (lock.clone(), file.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                std::fs::write(&file, "T3\tM3\t8\t1\n").unwrap();
+                std::fs::remove_dir(&lock).unwrap();
+            })
+        };
+        let said = shell.check(&held.heartbeat(), "beat").unwrap();
+        taking.join().unwrap();
+        assert!(said.contains(LOST_MARK), "{said}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "T3\tM3\t8\t1\n");
+        std::fs::write(&file, &before).unwrap();
+        // A lock held past the beat's wait (one left by a holder that
+        // died, cleared after a minute): the beat writes nothing, and
+        // says nothing lost; no one can take the lease meanwhile.
+        std::fs::create_dir(&lock).unwrap();
+        std::fs::write(&file, "T2\tM2\t7\t1\n").unwrap();
         let said = shell.check(&held.heartbeat(), "beat").unwrap();
         assert!(!said.contains(LOST_MARK), "{said}");
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "T2\tHOST2\tM2\t7\t1\n"
-        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "T2\tM2\t7\t1\n");
         assert!(lock.is_dir(), "another's lock is left");
         // Once it is given back, the heartbeat finds the lease lost.
         std::fs::remove_dir(&lock).unwrap();
@@ -706,6 +836,18 @@ mod tests {
         // Release, too, leaves another's lease.
         held.release(&shell).unwrap();
         assert!(file.exists());
+        // A release that cannot take the lock (another holds it past its
+        // wait) touches nothing: not the lease, even its own, nor the
+        // other's lock. Nor does a start, which says the lock is held.
+        std::fs::write(&file, &before).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        held.release(&shell).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        assert!(lock.is_dir(), "another's lock is left");
+        let e = Held::new(&d.path().join("B1").display().to_string(), Some("M2"))
+            .take(&shell, &before, "N1")
+            .unwrap_err();
+        assert!(format!("{e}").contains("locked"), "{e}");
     }
 
     #[test]
@@ -716,11 +858,11 @@ mod tests {
         // Its heartbeat set back an hour; the command waits, then reads it.
         let old = std::fs::read_to_string(&file).unwrap();
         let mut w: Vec<&str> = old.trim().split('\t').collect();
-        w[4] = "1";
+        w[3] = "1";
         std::fs::write(&file, format!("{}\n", w.join("\t"))).unwrap();
         let said = shell
             .check(
-                &held.beside(&format!("sleep 3; echo \"@@at $(cut -f5 -- {f})\""), 1),
+                &held.beside(&format!("sleep 3; echo \"@@at $(cut -f4 -- {f})\""), 1),
                 "plan",
             )
             .unwrap();
@@ -772,7 +914,7 @@ mod tests {
         // Taken over while it waits: said after it.
         let said = shell
             .check(
-                &held.beside(&format!("printf 'T2\\tH\\tM\\t1\\t1\\n' > {f}"), 1),
+                &held.beside(&format!("printf 'T2\\tM\\t1\\t1\\n' > {f}"), 1),
                 "plan",
             )
             .unwrap();

@@ -35,11 +35,12 @@ legume benchmark status NAME [--on REMOTE]
 
 Where benchmark NAME stands. Without --on, from its folder here, as
 benchmark_status says it. With --on, on the cluster REMOTE, read there
-and changing nothing: who holds its lease (the runner's host and pid,
-and how long ago its heartbeat was), and each stage's tasks by state:
-done, running, queued, failed (ended, not done), changed (done or queued
-under another key) and not started. It runs only bash, coreutils and
-squeue on the login node.";
+and changing nothing: who holds its lease (the runner's machine, by a
+pseudonym that says nothing of it, its pid, and how long ago its
+heartbeat was), and each stage's tasks by state: done, running, queued,
+failed (ended, not done), changed (done or queued under another key)
+and not started. It runs only bash, coreutils and squeue on the login
+node.";
 
 /// `legume benchmark adopt` with `args` (those after `adopt`).
 pub fn adopt_main(args: &[String], out: &mut dyn Write) -> Result<()> {
@@ -166,7 +167,8 @@ fn read_status(shell: &Shell, remote: &Remote, names: &Names, name: &str) -> Res
     };
     let real = format!("{folder}/{}", found.real);
     let mut said = format!("benchmark {name} on {on}, in {real}\n");
-    let runner = match lease::Lease::parse(&found.lease) {
+    let held = lease::Lease::parse(&found.lease);
+    let runner = match &held {
         None if found.lease.trim().is_empty() => {
             "runner: none holds its lease (none runs it now)".to_string()
         }
@@ -180,8 +182,10 @@ fn read_status(shell: &Shell, remote: &Remote, names: &Names, name: &str) -> Res
             l.said(found.now)
         ),
     };
-    said.push_str(&runner);
-    said.push('\n');
+    let whose = held
+        .map(|l| format!(" ({})", l.whose(lease::here().as_deref())))
+        .unwrap_or_default();
+    said.push_str(&format!("{runner}{whose}\n"));
     let plan_file = format!("{real}/{rel}/plan.json");
     if plan_text.trim().is_empty() {
         said.push_str("no plan.json there: it was not planned yet\n");

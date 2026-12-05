@@ -797,7 +797,7 @@ The result of exploring is **hypotheses**, not findings. Say so.
 | The day's slides: `report.pdf` (typeset by legume when built with `--features pdf`, nothing else to install) and `report.md`, figures in place, with the trail graph | New in legume-mcp 0.5.0 |
 | Recipes as MCP prompts on the `legume` server: `explore`, `triangulate` | New in legume-mcp 0.5.0 |
 | Benchmarks on a cluster, or on this machine, from the `legume` server: `benchmark_plan`, `benchmark_start`, `benchmark_status`, `benchmark_stop`, the prompt `benchmark` and section `benchmark` | New in legume-mcp 0.5.16, with `--features benchmark` |
-| A benchmark on a cluster from any machine: the project's folder there named for its id, a runner's lease (`take_over`), `benchmark_status` with `on`, `legume benchmark adopt` | New in legume-mcp 0.7.2, with `--features benchmark` |
+| A benchmark on a cluster from any machine: the project's folder there named for its id, a runner's lease (`take_over`), `benchmark_status` with `on`, `legume benchmark adopt` | New in legume-mcp 0.7.3, with `--features benchmark` |
 | `next` hints in results ("Next, if the person agrees"); tool annotations (read-only, writes, destructive) | New in legume-mcp 0.5.0; the job tools give them, each tool adds its own |
 | Testing on outside data (section 9): `plan` and data-beans `import` | Available with 0.5.0 |
 | lupin `decided_by` on labelling decisions | Available |

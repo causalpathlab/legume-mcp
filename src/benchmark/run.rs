@@ -343,11 +343,11 @@ impl<'a> Cluster<'a> {
                 names.old, remote.name, names.name
             )?;
         }
-        let (host, machine) = (lease::host(), lease::machine());
+        let here = lease::here();
         let note = lease::may_take(
             &found.lease,
             found.now,
-            machine.as_deref().map(|m| (host.as_str(), m)),
+            here.as_deref(),
             &crate::watch::alive,
             asked.take_over,
             name,
@@ -357,7 +357,7 @@ impl<'a> Cluster<'a> {
             writeln!(out, "{note}")?;
         }
         let dir = format!("{folder}/{}", names.name);
-        let held = lease::Held::new(&format!("{dir}/{rel}"), &host, machine.as_deref());
+        let held = lease::Held::new(&format!("{dir}/{rel}"), here.as_deref());
         held.take(shell, &found.lease, name)?;
         let c = Cluster {
             real: format!("{folder}/{}", found.real),
