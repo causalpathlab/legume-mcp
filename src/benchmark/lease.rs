@@ -207,14 +207,14 @@ pub(crate) fn ago(secs: u64) -> String {
 pub(crate) const NO_MACHINE: &str = "-";
 
 /// Whether a start may take benchmark `name`'s lease on `on`, held as
-/// `held` (empty for none) at the cluster's time `now`, by this machine
-/// of id `machine` (none: not known), where `alive` says whether a pid
-/// runs, and `take_over` asked: what it says as it takes it, or the
-/// refusal.
+/// `held` (empty for none) at the cluster's time `now`, from this machine
+/// `here`, its host and id (none: its id not known), where `alive` says
+/// whether a pid runs, and `take_over` asked: what it says as it takes
+/// it, or the refusal.
 pub(crate) fn may_take(
     held: &str,
     now: u64,
-    machine: Option<&str>,
+    here: Option<(&str, &str)>,
     alive: &dyn Fn(u32) -> bool,
     take_over: bool,
     name: &str,
@@ -235,9 +235,10 @@ pub(crate) fn may_take(
             )))
         };
     };
-    // Hosts' names repeat (laptops of one make, containers): only the
-    // machine's own id says the runner was here.
-    if machine.is_some_and(|m| m == l.machine) && !alive(l.pid) {
+    // The runner was here only when both match: hosts' names repeat
+    // (laptops of one make, containers), and machines that share a home
+    // folder over the network share the id kept in it.
+    if here.is_some_and(|(host, id)| host == l.host && id == l.machine) && !alive(l.pid) {
         return Ok(Some(format!(
             "taking over {name} on {on} from pid {}, gone from this machine",
             l.pid
@@ -359,16 +360,27 @@ impl Held {
 
     /// `command` run with the heartbeat beside it every `every` seconds,
     /// so the lease stays fresh while it waits (a plan's job in the
-    /// queue), and once more after it, which says [`LOST_MARK`] if it was
-    /// taken meanwhile. The beat stops with the command, or once the
-    /// shell that started it is gone (the connection dropped).
+    /// queue, however long), and once more after it, which says
+    /// [`LOST_MARK`] if it was taken meanwhile. The beat stops with the
+    /// command, or once the shell that started it is gone (the connection
+    /// dropped).
+    ///
+    /// Stopped, the beat ends between beats, never in one, so it never
+    /// leaves its lock behind. The script it goes in may run under
+    /// `set -e`, so nothing here may fail: the beat is reaped (`wait`,
+    /// which also keeps bash from saying it was terminated) and the trap
+    /// that stops it, should the command fail, is cleared once it has
+    /// ended, so it never signals a pid used again since.
     pub(crate) fn beside(&self, command: &str, every: u32) -> String {
         let beat = self.heartbeat();
         format!(
-            "( n=0; while [ $n -lt 1000 ] && sleep {every} && kill -0 $$ 2> /dev/null; do \
-             n=$((n + 1))\n{beat}done ) < /dev/null > /dev/null 2>&1 &\n\
-             beat=$!\ntrap 'kill $beat 2> /dev/null' EXIT\n{command}\n\
-             kill $beat 2> /dev/null || true\n{beat}"
+            "( stop=\ntrap 'stop=1' TERM\n\
+             while [ -z \"$stop\" ] && kill -0 $$ 2> /dev/null; do\n\
+             sleep {every} & s=$!\nwait $s || true\n\
+             if [ -n \"$stop\" ]; then kill $s 2> /dev/null || true; break; fi\n\
+             {beat}done ) < /dev/null > /dev/null 2>&1 &\n\
+             beat=$!\ntrap 'kill $beat 2> /dev/null || true' EXIT\n{command}\n\
+             kill $beat 2> /dev/null || true\nwait $beat 2> /dev/null || true\ntrap - EXIT\n{beat}"
         )
     }
 
@@ -461,7 +473,7 @@ mod tests {
         may_take(
             held,
             NOW,
-            Some("M1"),
+            Some(("HOST1", "M1")),
             &|_| alive,
             take_over,
             "N1",
@@ -470,7 +482,11 @@ mod tests {
     }
 
     fn line(machine: &str, at: u64) -> String {
-        format!("T1\tHOST2\t{machine}\t42\t{at}")
+        line_on("HOST2", machine, at)
+    }
+
+    fn line_on(host: &str, machine: &str, at: u64) -> String {
+        format!("T1\t{host}\t{machine}\t42\t{at}")
     }
 
     #[test]
@@ -502,12 +518,16 @@ mod tests {
         assert!(format!("{e}").contains("--take-over"), "{e}");
         assert!(take(&stale, true, true).unwrap().is_some());
         // This machine's, its pid gone: taken back, fresh or not.
-        assert!(take(&line("M1", NOW), false, false).unwrap().is_some());
-        assert!(take(&line("M1", NOW), true, false).is_err());
+        let here = line_on("HOST1", "M1", NOW);
+        assert!(take(&here, false, false).unwrap().is_some());
+        assert!(take(&here, true, false).is_err());
         // Another machine's of the same host name, or of none: not.
-        assert!(take(&line("M2", NOW), false, false).is_err());
-        assert!(take(&line(NO_MACHINE, NOW), false, false).is_err());
-        let unknown = may_take(&line("M1", NOW), NOW, None, &|_| false, false, "N1", "R1");
+        assert!(take(&line_on("HOST1", "M2", NOW), false, false).is_err());
+        assert!(take(&line_on("HOST1", NO_MACHINE, NOW), false, false).is_err());
+        // Of the same machine id on another host (a home folder shared
+        // over the network): its runner may be alive there.
+        assert!(take(&line("M1", NOW), false, false).is_err());
+        let unknown = may_take(&here, NOW, None, &|_| false, false, "N1", "R1");
         assert!(unknown.is_err(), "this machine's id not known");
         // One that cannot be read: only when asked.
         assert!(take("garbage", true, false).is_err());
@@ -612,7 +632,9 @@ mod tests {
             .check(&held.heartbeat(), "beat")
             .unwrap()
             .contains(LOST_MARK));
-        other.take(&shell, &text, "N1").unwrap();
+        // Taken over, as the lease reads now: the heartbeat rewrote it.
+        let now = std::fs::read_to_string(&file).unwrap();
+        other.take(&shell, &now, "N1").unwrap();
         assert!(shell
             .check(&held.heartbeat(), "beat")
             .unwrap()
@@ -710,6 +732,43 @@ mod tests {
             .unwrap();
         assert!(at > 1, "renewed while it waited: {said}");
         assert!(!said.contains(LOST_MARK), "{said}");
+        // As the plan runs it, under set -e, with more after it (by which
+        // time the shell has reaped the beat): it exits 0, and says
+        // nothing of the beat it ended.
+        let ran = shell
+            .run(&format!(
+                "set -e\n{}sleep 1\necho @@after\n",
+                held.beside("true", 1)
+            ))
+            .unwrap();
+        assert!(ran.ok(), "{ran:?}");
+        assert!(ran.stdout.contains("@@after"), "{ran:?}");
+        assert!(!ran.stderr.contains("Terminated"), "{ran:?}");
+        // Stopped while it beats, as often as it can: its lock is never
+        // left behind, so the next beat, and a take-over, find it free.
+        let lock = file.with_file_name(format!("{LEASE_FILE}.d"));
+        for _ in 0..5 {
+            let ran = shell
+                .run(&format!("set -e\n{}", held.beside("sleep 0.3", 0)))
+                .unwrap();
+            assert!(ran.ok(), "{ran:?}");
+            assert!(!lock.exists(), "the lock left behind: {ran:?}");
+        }
+        // The shell that started it killed (its connection dropped): the
+        // beat ends too, so it never keeps a gone runner's lease fresh.
+        let pid_file = d.path().join("beat.pid");
+        let p = quote(&pid_file.display().to_string());
+        let _ = shell.run(&held.beside(&format!("echo $beat > {p}\nkill -9 $$"), 1));
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let gone = (0..50).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            !crate::watch::alive(pid)
+        });
+        assert!(gone, "the beat outlived its shell");
         // Taken over while it waits: said after it.
         let said = shell
             .check(

@@ -306,8 +306,11 @@ pub fn ask(name: &str, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<R
 }
 
 /// Where a benchmark's commands run: this machine, or a remote over one
-/// SSH connection that every call shares (OpenSSH's ControlMaster, kept
-/// 10 minutes after the last).
+/// SSH connection that every call of this process shares (OpenSSH's
+/// ControlMaster, kept 10 minutes after the last, or until
+/// [`Shell::close`]). Each process has its own, so its close never ends
+/// another's calls; each logs in for itself, which a detached runner,
+/// with no terminal, does with a key.
 #[derive(Clone)]
 pub struct Shell {
     /// The SSH target and the shared connection's socket; `None` for this
@@ -319,6 +322,7 @@ pub struct Shell {
 
 /// What a script printed and how it exited: its stdout as text, or as
 /// the bytes it printed.
+#[derive(Debug)]
 pub struct Ran<O = String> {
     pub stdout: O,
     pub stderr: String,
@@ -344,11 +348,14 @@ impl Shell {
     /// The remote at SSH `target`.
     pub fn ssh(target: &str) -> Shell {
         // The socket's path is kept short: a Unix socket's is at most
-        // about 100 bytes. %C is OpenSSH's hash of the connection.
+        // about 100 bytes. %C is OpenSSH's hash of the connection. Each
+        // process has its own, so its close (`-O exit`, which ends every
+        // call over it) never cuts another runner's call short.
         // SAFETY: getuid has no preconditions.
         let uid = unsafe { libc::getuid() };
+        let pid = std::process::id();
         Shell {
-            ssh: Some((target.to_string(), format!("/tmp/legume-{uid}-%C"))),
+            ssh: Some((target.to_string(), format!("/tmp/legume-{uid}-{pid}-%C"))),
             env: Vec::new(),
         }
     }
@@ -681,5 +688,16 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("M1: exit 4: no"), "{e}");
+    }
+
+    #[test]
+    fn each_process_has_its_own_connection_so_its_close_ends_no_others() {
+        let (_, control) = Shell::ssh("HOST1").ssh.expect("an ssh shell");
+        let pid = format!("-{}-", std::process::id());
+        assert!(control.contains(&pid), "{control}");
+        // %C becomes 40 hex digits; ssh adds a suffix of its own to the
+        // socket's name as it makes it.
+        let made = control.replace("%C", &"f".repeat(40)) + ".XXXXXXXXXXXXXXXX";
+        assert!(made.len() < 100, "a socket's path is short: {made}");
     }
 }

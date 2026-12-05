@@ -207,12 +207,7 @@ pub fn main(args: &[String], out: &mut dyn Write) -> Result<()> {
         .filter(|a| named.is_empty() || named.contains(&a.name))
         .collect();
     let (servers, left) = servers();
-    // Given up first, readable or not, so marking the project makes the
-    // new one.
-    if new_id {
-        crate::project_id::forget(&project)?;
-    }
-    connect(&project, &agents, &servers, &left, out)?;
+    connect(&project, &agents, &servers, &left, new_id, out)?;
     if new_id {
         if let Some(id) = crate::project_id::id(&project)? {
             writeln!(
@@ -231,6 +226,7 @@ fn connect(
     agents: &[&Agent],
     servers: &[(String, String)],
     left: &[&str],
+    new_id: bool,
     out: &mut dyn Write,
 ) -> Result<()> {
     writeln!(out, "Project: {}", project.display())?;
@@ -243,7 +239,7 @@ fn connect(
             left.join(", ")
         )?;
     }
-    mark(project)?;
+    mark(project, new_id)?;
     let mut failed = Vec::new();
     for a in agents {
         let saved = match save(project, a.file, a.format, servers) {
@@ -319,14 +315,19 @@ fn connect(
 }
 
 /// The project marked as one ([`crate::project::MARK`]): its servers find
-/// it from any subfolder an agent is started in.
-fn mark(project: &Path) -> Result<()> {
+/// it from any subfolder an agent is started in. Its id kept, or made; a
+/// new one in its place, `new_id`, readable or not.
+fn mark(project: &Path, new_id: bool) -> Result<()> {
     let dir = project.join(crate::project::MARK);
     if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
         std::fs::create_dir(&dir).with_context(|| format!("making {}", dir.display()))?;
         write_readme(&dir)?;
     }
-    crate::project_id::ensure(project)?;
+    if new_id {
+        crate::project_id::renew(project)?;
+    } else {
+        crate::project_id::ensure(project)?;
+    }
     Ok(())
 }
 
@@ -1008,7 +1009,14 @@ mod tests {
     fn init_claude(dir: &Path) -> (Result<()>, String) {
         let claude: Vec<&Agent> = AGENTS.iter().filter(|a| a.flag == "--claude").collect();
         let mut out = Vec::new();
-        let r = connect(dir, &claude, &named(&["legume", "senna"]), &[], &mut out);
+        let r = connect(
+            dir,
+            &claude,
+            &named(&["legume", "senna"]),
+            &[],
+            false,
+            &mut out,
+        );
         (r, String::from_utf8(out).unwrap())
     }
 
@@ -1275,9 +1283,18 @@ mod tests {
     #[test]
     fn the_project_is_marked_once() {
         let dir = tempfile::tempdir().unwrap();
-        mark(dir.path()).unwrap();
-        mark(dir.path()).unwrap();
+        mark(dir.path(), false).unwrap();
+        let id = crate::project_id::id(dir.path()).unwrap().unwrap();
+        mark(dir.path(), false).unwrap();
         assert!(dir.path().join(".legume/README.md").is_file());
+        assert_eq!(crate::project_id::id(dir.path()).unwrap(), Some(id.clone()));
+        // --new-id: a new one in its place, even over one that cannot be
+        // read (the refusal of which says to run it).
+        std::fs::write(dir.path().join(".legume/id"), "ID1\n").unwrap();
+        assert!(mark(dir.path(), false).is_err());
+        mark(dir.path(), true).unwrap();
+        let new = crate::project_id::id(dir.path()).unwrap().unwrap();
+        assert!(crate::project_id::is_id(&new) && new != id, "{new}");
     }
 
     #[test]

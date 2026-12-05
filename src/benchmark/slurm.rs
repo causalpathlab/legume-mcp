@@ -203,7 +203,7 @@ impl Slurm {
                 resumed.done.push(i);
                 continue;
             }
-            let placed = placed(f, &poll, t);
+            let placed = placed(placement(f).as_ref(), &poll, t);
             if done.is_some() || matches!(placed, Some((_, false))) {
                 resumed.rekeyed.push(i);
             }
@@ -253,11 +253,15 @@ impl Slurm {
                 let done = f
                     .and_then(|f| f.done.as_deref())
                     .and_then(|j| super::plan::done_key(j.as_bytes()));
-                match (done, placed(f, &poll, t)) {
+                let p = placement(f);
+                match (done, placed(p.as_ref(), &poll, t)) {
                     (Some(k), _) if k == t.key => Census::Done,
                     (_, Some((job, true))) if poll.queued.contains(&job) => Census::Running,
                     (_, Some((_, true))) => Census::Queued,
                     (Some(_), _) | (_, Some((_, false))) => Census::Changed,
+                    // Placed under another key and gone from the queue:
+                    // of the spec as it was.
+                    _ if p.as_ref().is_some_and(|p| p.key != t.key) => Census::Changed,
                     // Ended, or placed and gone from the queue without an
                     // exit.json (its node failed, or it was cancelled).
                     _ if f.is_some_and(|f| f.exit || f.slurm.is_some()) => Census::Ended,
@@ -499,21 +503,26 @@ fn common_folder<'a>(
     Some(common)
 }
 
-/// The array task task `t`'s `slurm.json` (in its files `f`) names,
-/// when no `exit.json` says it ended and the queue has it, or may: with
-/// whether it was placed under the task's key.
-fn placed(f: Option<&TaskFiles>, poll: &Poll, t: &Task) -> Option<(Job, bool)> {
+/// What a task's `slurm.json` (in its files `f`) says, when no
+/// `exit.json` says the task ended.
+fn placement(f: Option<&TaskFiles>) -> Option<Placed> {
     f.filter(|f| !f.exit)
         .and_then(|f| f.slurm.as_deref())
         .and_then(|j| serde_json::from_str::<Placed>(j).ok())
-        .map(|p| {
-            let job = Job {
-                array_job: p.array_job_id,
-                index: p.index,
-            };
-            (job, p.key == t.key)
-        })
-        .filter(|(j, _)| poll.may_be_queued(j))
+}
+
+/// The array task task `t`'s placement `p` ([`placement`]) names, when
+/// the queue has it, or may: with whether it was placed under the task's
+/// key.
+fn placed(p: Option<&Placed>, poll: &Poll, t: &Task) -> Option<(Job, bool)> {
+    p.map(|p| {
+        let job = Job {
+            array_job: p.array_job_id.clone(),
+            index: p.index,
+        };
+        (job, p.key == t.key)
+    })
+    .filter(|(j, _)| poll.may_be_queued(j))
 }
 
 /// Where a task stands on the cluster, as a status reads it.

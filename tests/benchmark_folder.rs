@@ -30,17 +30,24 @@ impl World {
         std::fs::create_dir_all(w.cluster()).unwrap();
         w.mark(&w.project());
         std::fs::write(w.project().join("spec.json"), SPEC).unwrap();
-        let remotes = w.root().join("config/remotes.toml");
+        w.remote(None);
+        w
+    }
+
+    /// Remote REMOTE1 in `remotes.toml`: the cluster folder, and `bin`,
+    /// where its tools are, when given.
+    fn remote(&self, bin: Option<&Path>) {
+        let remotes = self.root().join("config/remotes.toml");
         std::fs::create_dir_all(remotes.parent().unwrap()).unwrap();
+        let bin = bin.map_or(String::new(), |b| format!("bin = \"{}\"\n", b.display()));
         std::fs::write(
             remotes,
             format!(
-                "[REMOTE1]\nssh = \"HOST1\"\nfolder = \"{}\"\npartition = \"PART1\"\n",
-                w.cluster().display()
+                "[REMOTE1]\nssh = \"HOST1\"\nfolder = \"{}\"\n{bin}partition = \"PART1\"\n",
+                self.cluster().display()
             ),
         )
         .unwrap();
-        w
     }
 
     fn root(&self) -> &Path {
@@ -146,6 +153,40 @@ fn a_run_is_refused_while_another_runner_holds_a_fresh_lease() {
     assert!(lease.starts_with("T9\tHOST2\tM9\t42\t"), "{lease}");
 }
 
+/// The plan, run as a run runs it on the cluster (under `set -e`, its
+/// lease's heartbeat beside the planning job), ends as the plan does: here
+/// refused after planning, for a stage that wants GPUs, before anything is
+/// submitted; the lease given up. Nothing runs a task, so it runs here.
+#[test]
+fn a_plan_on_the_cluster_ends_as_planned_with_its_lease_beside_it() {
+    let w = World::new();
+    let tools = w.root().join("pfx/bin");
+    std::fs::create_dir_all(&tools).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_legume"), tools.join("legume")).unwrap();
+    let tool = tools.join("TOOL1");
+    std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    w.remote(Some(&tools));
+    std::fs::write(
+        w.project().join("spec.json"),
+        SPEC.replace(r#""name": "sim","#, r#""name": "sim", "gpus": 1,"#)
+            .replace(r#""name": "N1","#, r#""name": "N1", "gpus": [0],"#),
+    )
+    .unwrap();
+    let o = w.run();
+    let s = said(&o);
+    assert!(s.contains("wants GPUs"), "{s}");
+    assert_eq!(o.status.code(), Some(3), "{s}");
+    assert!(!s.contains("Terminated"), "{s}");
+    assert_eq!(w.log("srun.log").lines().count(), 1, "planned once");
+    assert_eq!(w.log("sbatch.log"), "", "nothing submitted");
+    assert!(w.bench().join("plan.json").is_file());
+    assert!(
+        !w.bench().join("runner.lease").exists(),
+        "the lease given up"
+    );
+}
+
 #[test]
 fn a_stale_lease_is_taken_over_only_when_asked() {
     let w = World::new();
@@ -228,9 +269,9 @@ fn a_status_on_the_cluster_counts_each_stage_and_changes_nothing() {
     let bench = w.bench();
     let task_dir = |id: &str| bench.join("tasks").join(id);
     let mut tasks = Vec::new();
-    for id in ["T1", "T2", "T3", "T4", "T5"] {
+    for id in ["T1", "T2", "T3", "T4", "T5", "T6"] {
         std::fs::create_dir_all(task_dir(id)).unwrap();
-        let stage = if id == "T5" { "s2" } else { "s" };
+        let stage = if id >= "T5" { "s2" } else { "s" };
         tasks.push(json!({
             "id": id, "argv": ["true"], "env": {}, "dir": task_dir(id), "timeout_secs": 60,
             "makes": [], "key": format!("key-{id}"), "mem_gb": 1.0, "threads": 1, "gpus": 0,
@@ -244,7 +285,8 @@ fn a_status_on_the_cluster_counts_each_stage_and_changes_nothing() {
     .unwrap();
     // T1 done, T2 pending in the run's queue, T3 ended not done, T4 placed
     // and gone from the queue without an exit.json (its node failed), T5
-    // never started.
+    // never started, T6 placed under another key (the spec changed since)
+    // and gone from the queue.
     std::fs::write(task_dir("T1").join("done.json"), r#"{"key": "key-T1"}"#).unwrap();
     std::fs::write(
         task_dir("T2").join("slurm.json"),
@@ -255,6 +297,11 @@ fn a_status_on_the_cluster_counts_each_stage_and_changes_nothing() {
     std::fs::write(
         task_dir("T4").join("slurm.json"),
         r#"{"array_job_id": "102", "index": 0, "key": "key-T4"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        task_dir("T6").join("slurm.json"),
+        r#"{"array_job_id": "102", "index": 1, "key": "key-old"}"#,
     )
     .unwrap();
     let real = w.cluster().join(format!("P1-{ID}"));
@@ -289,8 +336,8 @@ fn a_status_on_the_cluster_counts_each_stage_and_changes_nothing() {
                 "not-started"
             ],
             vec!["s", "4", "1", "0", "1", "2", "0", "0"],
-            vec!["s2", "1", "0", "0", "0", "0", "0", "1"],
-            vec!["total", "5", "1", "0", "1", "2", "0", "1"],
+            vec!["s2", "2", "0", "0", "0", "0", "1", "1"],
+            vec!["total", "6", "1", "0", "1", "2", "1", "1"],
         ],
         "{s}"
     );

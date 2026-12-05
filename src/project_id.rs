@@ -80,25 +80,31 @@ pub fn ensure(root: &Path) -> Result<Option<String>> {
     };
     let _ = std::fs::remove_file(&part);
     match placed {
+        // What the file holds: a rename may have been overtaken by a
+        // second start's.
         Ok(()) => {
             write_roots(root, &[root.to_path_buf()])?;
-            Ok(Some(made))
+            id(root)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => id(root),
         Err(e) => Err(e).with_context(|| format!("writing {}", path.display())),
     }
 }
 
-/// The id of the project at `root` given up, readable or not, so the next
-/// [`ensure`] makes a new one, and with it a new folder on a cluster.
-pub fn forget(root: &Path) -> Result<()> {
+/// A new id for the project at `root`, in place of the one it had,
+/// readable or not, in one step (written whole, then renamed over it):
+/// with it, a new folder on a cluster. It is seen at `root` only.
+pub fn renew(root: &Path) -> Result<String> {
+    let made = fresh();
     let path = id_file(root);
-    match std::fs::remove_file(&path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(e).with_context(|| format!("removing {}", path.display()))
-        }
-        _ => Ok(()),
+    let part = root.join(MARK).join(format!("{ID_FILE}.{made}"));
+    crate::project::write_fresh(&part, format!("{made}\n").as_bytes())?;
+    if let Err(e) = std::fs::rename(&part, &path) {
+        let _ = std::fs::remove_file(&part);
+        return Err(e).with_context(|| format!("writing {}", path.display()));
     }
+    write_roots(root, &[root.to_path_buf()])?;
+    Ok(made)
 }
 
 /// Where the project at `root`, of id `id`, stands among the folders it
@@ -194,8 +200,7 @@ mod tests {
         assert!(is_id(&made), "{made}");
         assert_eq!(ensure(d.path()).unwrap().as_deref(), Some(made.as_str()));
         assert_eq!(seen(d.path(), &made).unwrap(), Seen::Known);
-        forget(d.path()).unwrap();
-        let again = ensure(d.path()).unwrap().unwrap();
+        let again = renew(d.path()).unwrap();
         assert_ne!(again, made);
         assert_eq!(id(d.path()).unwrap(), Some(again));
         let names: Vec<_> = std::fs::read_dir(d.path().join(MARK))
@@ -221,9 +226,9 @@ mod tests {
         std::fs::write(id_file(d.path()), "ID1\n").unwrap();
         let e = ensure(d.path()).unwrap_err();
         assert!(format!("{e:#}").contains("--new-id"), "{e:#}");
-        // What --new-id does: it is given up, and a new one made.
-        forget(d.path()).unwrap();
-        assert!(is_id(&ensure(d.path()).unwrap().unwrap()));
+        // What --new-id does: a new one in its place.
+        let made = renew(d.path()).unwrap();
+        assert_eq!(ensure(d.path()).unwrap(), Some(made));
     }
 
     #[cfg(unix)]
@@ -251,8 +256,7 @@ mod tests {
         std::os::unix::fs::symlink(&a, &link).unwrap();
         assert_eq!(seen(&link, &made).unwrap(), Seen::Known);
         // Given its own id, the copy is its own project.
-        forget(&b).unwrap();
-        let own = ensure(&b).unwrap().unwrap();
+        let own = renew(&b).unwrap();
         assert_eq!(seen(&b, &own).unwrap(), Seen::Known);
         // A synced copy at a new place, the old one not on this machine.
         std::fs::write(a.join(MARK).join(ROOTS_FILE), "/nowhere/A1\n").unwrap();
