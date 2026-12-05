@@ -185,20 +185,42 @@ pub(crate) fn kept_remote(on: &str, ask: Option<&mut dyn Write>) -> Result<Remot
     }
 }
 
-/// `legume benchmark run SPEC [--on ON] [--rerun-changed]`, run by this
-/// legume's own binary: on remote `on`, or on this machine.
-pub(crate) fn run_command(
-    spec_file: &Path,
-    on: Option<&str>,
-    rerun_changed: bool,
-) -> Result<Command> {
+/// What a run is asked beyond its spec and where it runs.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Asked {
+    /// Tasks the spec changed since an earlier run are run again.
+    pub(crate) rerun_changed: bool,
+    /// A stale lease of another runner on the cluster is taken over.
+    pub(crate) take_over: bool,
+}
+
+impl Asked {
+    /// Refused when it cannot be asked of a run on remote `on` (none: on
+    /// this machine): a take-over is of a lease on a cluster.
+    pub(crate) fn check(self, on: Option<&str>) -> Result<Self> {
+        if self.take_over && on.is_none() {
+            return Err(crate::command::usage(
+                "a take-over (--take-over, benchmark_start's take_over) is of a lease on a \
+                 cluster: it needs on, the remote (--on REMOTE)",
+            ));
+        }
+        Ok(self)
+    }
+}
+
+/// `legume benchmark run SPEC [--on ON] [--rerun-changed] [--take-over]`,
+/// run by this legume's own binary: on remote `on`, or on this machine.
+pub(crate) fn run_command(spec_file: &Path, on: Option<&str>, asked: Asked) -> Result<Command> {
     let mut cmd = crate::own_command(["benchmark", "run"])?;
     cmd.arg(spec_file);
     if let Some(on) = on {
         cmd.arg("--on").arg(on);
     }
-    if rerun_changed {
+    if asked.rerun_changed {
         cmd.arg("--rerun-changed");
+    }
+    if asked.take_over {
+        cmd.arg("--take-over");
     }
     Ok(cmd)
 }
@@ -219,8 +241,7 @@ pub(crate) struct Detach<'a> {
     pub(crate) spec: &'a Spec,
     pub(crate) spec_key: &'a str,
     pub(crate) on: Option<&'a str>,
-    /// Tasks the spec changed since an earlier run are run again.
-    pub(crate) rerun_changed: bool,
+    pub(crate) asked: Asked,
 }
 
 /// A runner started.
@@ -286,7 +307,7 @@ pub(crate) fn detach(
         .open(&log_path)
         .with_context(|| format!("opening {}", log_path.display()))?;
     let started = crate::project::rfc3339();
-    let mut cmd = run_command(d.spec_file, d.on, d.rerun_changed)?;
+    let mut cmd = run_command(d.spec_file, d.on, d.asked)?;
     // The command as run, but for this legume's own path.
     let args: Vec<String> = cmd
         .get_args()
@@ -328,7 +349,7 @@ pub(crate) fn detach(
 pub(super) fn detach_main(
     spec_file: &Path,
     on: Option<&str>,
-    rerun_changed: bool,
+    asked: Asked,
     out: &mut dyn Write,
 ) -> Result<()> {
     let text = std::fs::read_to_string(spec_file)
@@ -342,7 +363,7 @@ pub(super) fn detach_main(
         spec: &spec,
         spec_key: &super::key::spec_key(&value),
         on,
-        rerun_changed,
+        asked,
     };
     let started = detach(&d, Some(&mut *out), &mut || Ok(())).map_err(|e| {
         match e.downcast_ref::<Refused>() {
@@ -456,14 +477,37 @@ mod tests {
 
     #[test]
     fn a_run_is_legume_benchmark_run_spec_on_remote() {
-        let cmd = run_command(Path::new("specs-in/N1.json"), Some("REMOTE1"), false).unwrap();
+        let cmd = run_command(
+            Path::new("specs-in/N1.json"),
+            Some("REMOTE1"),
+            Asked::default(),
+        )
+        .unwrap();
         let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
         assert_eq!(
             args,
             ["benchmark", "run", "specs-in/N1.json", "--on", "REMOTE1"]
         );
-        let here = run_command(Path::new("specs-in/N1.json"), None, false).unwrap();
+        let here = run_command(Path::new("specs-in/N1.json"), None, Asked::default()).unwrap();
         let args: Vec<&std::ffi::OsStr> = here.get_args().collect();
         assert_eq!(args, ["benchmark", "run", "specs-in/N1.json"]);
+        let asked = Asked {
+            rerun_changed: true,
+            take_over: true,
+        };
+        let both = run_command(Path::new("specs-in/N1.json"), Some("REMOTE1"), asked).unwrap();
+        let args: Vec<&std::ffi::OsStr> = both.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "benchmark",
+                "run",
+                "specs-in/N1.json",
+                "--on",
+                "REMOTE1",
+                "--rerun-changed",
+                "--take-over"
+            ]
+        );
     }
 }

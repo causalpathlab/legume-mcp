@@ -21,9 +21,11 @@
 //! every task is done, 1 when any is not.
 
 use super::executor::{round, unix_secs, Ended, Executor, Round, TaskExit};
+use super::lease;
 use super::plan::{PlanDoc, Task};
 use super::pool::{Budget, Pool, State, Want};
 use super::remote::{self, Remote, Shell};
+use super::runner::Asked;
 use super::slurm::{srun, Site, Slurm};
 use crate::command::{failed, flags, refuse, usage, Flag};
 use crate::project::quote;
@@ -36,6 +38,7 @@ use std::time::{Duration, Instant};
 /// `legume benchmark run`'s usage.
 pub const USAGE: &str = "\
 legume benchmark run SPEC [--on REMOTE] [--detach] [--rerun-changed]
+                         [--take-over]
 
 Without --on, runs the benchmark of the spec SPEC on this machine: the
 spec is planned here (as legume benchmark plan does), and each task
@@ -60,6 +63,17 @@ here. At the end, the scores of the tasks done are copied here and
 gathered into summary.tsv and the rest (legume benchmark gather --help).
 Ctrl-C cancels the run's tasks; run again to resume.
 
+On the cluster, the project's folder is named for the project and its id
+(.legume/id, legume init --help), so the project opened at another path,
+a synced folder on another machine, resumes there. A project without an
+id keeps the folder named for its path here; the first run with one
+links the new name to that folder. legume benchmark adopt links another.
+A runner holds a lease on the benchmark's folder there, renewed at each
+poll: a run from anywhere is refused while another runner's is fresh,
+and one stale (its heartbeat stopped for 15 minutes: a machine gone
+down) is taken over only with --take-over, or when its runner was on
+this machine and is gone. A runner whose lease was taken over leaves.
+
 With --detach, the run starts in the background, in a session of its
 own, and this returns at once: its output goes to run.log in the
 benchmark's folder, and its pid to runner.json there. legume benchmark
@@ -77,6 +91,7 @@ const FLAGS: &[Flag] = &[
     Flag::once(&["--on"]),
     Flag::switch(&["--detach"]),
     Flag::switch(&["--rerun-changed"]),
+    Flag::switch(&["--take-over"]),
 ];
 
 /// Cores the pool may book at once on a cluster: Slurm's scheduler and
@@ -105,6 +120,7 @@ const CLUSTER_PACE: Pace = Pace {
 };
 
 /// This machine's pace: a child's end is seen at once.
+#[cfg(target_os = "linux")]
 const LOCAL_PACE: Pace = Pace {
     first: Duration::from_secs(1),
     step: Duration::from_millis(500),
@@ -129,22 +145,24 @@ pub fn main(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result
     let Some(given) = flags(FLAGS, rest)? else {
         return Ok(writeln!(out, "{USAGE}")?);
     };
-    let (mut on, mut detach, mut rerun_changed) = (None, false, false);
+    let (mut on, mut detach, mut asked) = (None, false, Asked::default());
     for (flag, v) in given {
         match flag {
             "--detach" => detach = true,
-            "--rerun-changed" => rerun_changed = true,
+            "--rerun-changed" => asked.rerun_changed = true,
+            "--take-over" => asked.take_over = true,
             _ => on = Some(v.to_string()),
         }
     }
     let spec = spec.ok_or_else(|| usage("run needs SPEC, the spec's JSON file"))?;
+    let asked = asked.check(on.as_deref())?;
     if detach {
-        return super::runner::detach_main(&spec, on.as_deref(), rerun_changed, out);
+        return super::runner::detach_main(&spec, on.as_deref(), asked, out);
     }
     super::runner::keep_alive_lock();
     let ran = match &on {
-        Some(on) => run(&spec, on, rerun_changed, out, err),
-        None => run_here(&spec, rerun_changed, out, err),
+        Some(on) => run(&spec, on, asked, out, err),
+        None => run_here(&spec, asked.rerun_changed, out, err),
     };
     let result = ran.and_then(|code| match code {
         0 => Ok(()),
@@ -158,12 +176,12 @@ pub fn main(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result
     result
 }
 
-/// The run of spec `spec_file` on remote `on`, rerunning the tasks it
-/// changed when `rerun_changed`: its exit code.
+/// The run of spec `spec_file` on remote `on`, as `asked`: its exit
+/// code.
 fn run(
     spec_file: &Path,
     on: &str,
-    rerun_changed: bool,
+    asked: Asked,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<i32> {
@@ -172,29 +190,33 @@ fn run(
     let (spec, value) = super::spec::parse(&text)?;
     let spec_key = super::key::spec_key(&value);
     let root = crate::project::root().context("finding the project's folder")?;
-    // Named for the project and its place here, so two projects of one
-    // name keep apart there.
-    let project = format!(
-        "{}-{}",
-        root.file_name()
-            .map_or("project".into(), |n| n.to_string_lossy()),
-        &super::key::key(root.display().to_string().as_bytes())[..8]
-    );
+    let names = cluster_names(&root)?;
     let remote = remote::named(on, out)?;
     let shell = Shell::ssh(&remote.ssh);
-    let c = Cluster {
-        dir: format!("{}/{project}", remote.folder.trim_end_matches('/')),
-        legume: remote.bin.as_ref().map_or("legume".into(), |b| {
-            format!("{}/legume", b.trim_end_matches('/'))
-        }),
-        remote: &remote,
-        shell: &shell,
-        rerun_changed,
-    };
     let local = root.join(super::bench_rel(&spec.name));
-    let result = c.run(&spec, &spec_key, &text, &local, out, err);
+    let result =
+        Cluster::open(&remote, &shell, &names, &spec.name, asked, out, err).and_then(|c| {
+            let ran = c.run(&spec, &spec_key, &text, &local, out, err);
+            if let Err(e) = c.held.release(&shell) {
+                writeln!(err, "warning: {e:#}")?;
+            }
+            ran
+        });
     shell.close();
     result
+}
+
+/// The names of the folder on a cluster of the project at `root`: by its
+/// id, made now when it was marked before ids. Refused for a copy of a
+/// project here, which would share its folder.
+pub(crate) fn cluster_names(root: &Path) -> Result<lease::Names> {
+    let id = crate::project_id::ensure(root)?;
+    if let Some(id) = &id {
+        if let crate::project_id::Seen::Copy(other) = crate::project_id::seen(root, id)? {
+            return Err(crate::project_id::copy_refusal(root, &other));
+        }
+    }
+    Ok(lease::names(root, id.as_deref()))
 }
 
 /// The run of spec `spec_file` on this machine: planned here, each task
@@ -264,19 +286,93 @@ const LEGUME_MARK: &str = "@@legume ";
 /// The line before plan.json in the planning call's output.
 const PLAN_MARK: &str = "@@plan.json";
 
+/// How often, in seconds, the lease is renewed while the plan waits.
+const LEASE_BEAT_SECS: u32 = 60;
+
 /// What a run needs of the cluster, as shell words.
 struct Cluster<'a> {
     remote: &'a Remote,
     shell: &'a Shell,
     /// The project's folder there.
     dir: String,
+    /// The folder it leads to, through links: what names the run in
+    /// Slurm.
+    real: String,
     /// `legume` there.
     legume: String,
     /// Tasks the spec changed since an earlier run are run again.
     rerun_changed: bool,
+    /// The benchmark's lease there, renewed while the plan waits and at
+    /// each poll.
+    held: lease::Held,
 }
 
-impl Cluster<'_> {
+impl<'a> Cluster<'a> {
+    /// The project's folder, named `names`, found or made on `remote`
+    /// through `shell` (linked to the old one when only that is there),
+    /// and benchmark `name`'s lease there taken, as `asked`: in two
+    /// short calls, before anything is planned.
+    fn open(
+        remote: &'a Remote,
+        shell: &'a Shell,
+        names: &lease::Names,
+        name: &str,
+        asked: Asked,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> Result<Self> {
+        let folder = remote.folder.trim_end_matches('/');
+        let rel = super::bench_rel(name).display().to_string();
+        let found = lease::parse_found(&shell.check(
+            &lease::find_script(folder, names, &rel, true),
+            "finding the project's folder on the cluster",
+        )?)?
+        .context("finding the project's folder on the cluster: it is not there")?;
+        if found.linked {
+            writeln!(
+                out,
+                "{} on {} now leads to {}, the folder of this project's earlier runs",
+                names.name, remote.name, names.old
+            )?;
+        }
+        if found.other {
+            writeln!(
+                err,
+                "note: {} on {} holds runs made from this folder before the project had an \
+                 id; this run is in {}",
+                names.old, remote.name, names.name
+            )?;
+        }
+        let here = lease::here();
+        let note = lease::may_take(
+            &found.lease,
+            found.now,
+            here.as_deref(),
+            &crate::watch::alive,
+            asked.take_over,
+            name,
+            &remote.name,
+        )?;
+        if let Some(note) = note {
+            writeln!(out, "{note}")?;
+        }
+        let dir = format!("{folder}/{}", names.name);
+        let held = lease::Held::new(&format!("{dir}/{rel}"), here.as_deref());
+        held.take(shell, &found.lease, name)?;
+        let c = Cluster {
+            real: format!("{folder}/{}", found.real),
+            dir,
+            legume: remote.bin.as_ref().map_or("legume".into(), |b| {
+                format!("{}/legume", b.trim_end_matches('/'))
+            }),
+            remote,
+            shell,
+            rerun_changed: asked.rerun_changed,
+            held,
+        };
+        Ok(c)
+    }
+
     /// `PATH` with the remote's tools first, as a shell assignment, or
     /// nothing.
     fn path(&self) -> String {
@@ -320,13 +416,18 @@ impl Cluster<'_> {
                 here = env!("CARGO_PKG_VERSION"),
             )
         });
+        // The lease kept fresh while the planning job waits in the queue,
+        // and read once more after it, before anything is submitted.
+        let planned = self.held.beside(
+            &format!("{}LEGUME_MCP_PROJECT={d} {plan}", self.path()),
+            LEASE_BEAT_SECS,
+        );
         let said = self.shell.check(
             &format!(
                 "set -e\n{installed}mkdir -p {d}/specs-in\nprintf '%s\\n' {} > {d}/{s}\n\
-                 cd {d}\n{path}LEGUME_MCP_PROJECT={d} {plan}\necho {PLAN_MARK}\ncat {}/plan.json\n",
+                 cd {d}\n{planned}echo {PLAN_MARK}\ncat {}/plan.json\n",
                 quote(text),
                 quote(&self.bench(&spec.name)),
-                path = self.path(),
             ),
             "planning on the cluster",
         )?;
@@ -336,6 +437,9 @@ impl Cluster<'_> {
         let (said, plan) = said
             .split_once(&format!("{PLAN_MARK}\n"))
             .context("planning on the cluster: no plan.json")?;
+        if said.lines().any(|l| l == lease::LOST_MARK) {
+            return Err(lease::LeaseLost.into());
+        }
         let doc: PlanDoc = serde_json::from_str(plan).context("reading plan.json")?;
         if doc.legume.as_deref() != Some(env!("CARGO_PKG_VERSION")) {
             return Err(self.other_legume(doc.legume.as_deref()));
@@ -366,11 +470,7 @@ impl Cluster<'_> {
         out: &mut dyn Write,
         err: &mut dyn Write,
     ) -> Result<i32> {
-        // The run's name in Slurm, the same for every run of this benchmark
-        // here, so a run again finds the last one's array jobs; it says
-        // nothing of the person or the place.
-        let key = super::key::key(format!("{}\n{}", self.dir, spec.name).as_bytes());
-        let run = format!("legume-{}", &key[..12]);
+        let run = super::slurm::run_name(&self.real, &spec.name);
         writeln!(
             out,
             "planning {} on {} (a compute node)",
@@ -393,6 +493,7 @@ impl Cluster<'_> {
             partition: self.remote.partition.clone(),
             account: self.remote.account.clone(),
             max_array: usize::MAX,
+            heartbeat: self.held.heartbeat(),
         };
         let budget = Budget {
             cores: CLUSTER_CORES,
@@ -608,6 +709,10 @@ impl<'a> Runner<'a> {
             // A round the cluster did not answer (a dropped connection) is
             // tried again: what it would have launched is pending again.
             if let Some(e) = round.error {
+                // Another runner has the benchmark now: this one leaves at once.
+                if e.is::<super::lease::LeaseLost>() {
+                    return Err(e);
+                }
                 failures += 1;
                 if failures >= MAX_FAILURES {
                     return Err(e.context(format!(

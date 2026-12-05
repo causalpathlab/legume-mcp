@@ -60,6 +60,36 @@ pub struct Site {
     pub account: Option<String>,
     /// Tasks in one array job at most, besides the cluster's MaxArraySize.
     pub max_array: usize,
+    /// Shell lines each poll runs first (the runner's heartbeat, which
+    /// prints the lease's lost mark once another runner took it), or
+    /// none.
+    pub heartbeat: String,
+}
+
+impl Site {
+    /// The site of run `run`, only to read where its tasks stand
+    /// ([`Slurm::census`]): nothing is submitted through it.
+    pub(crate) fn reading(run: String) -> Site {
+        Site {
+            legume: String::new(),
+            plan: String::new(),
+            slurm_dir: String::new(),
+            run,
+            partition: None,
+            account: None,
+            max_array: usize::MAX,
+            heartbeat: String::new(),
+        }
+    }
+}
+
+/// The run's name in Slurm, for benchmark `name` in the project's folder
+/// `real` there (through any link): the same for every run of it, so a run
+/// again, or a status, finds the last one's array jobs. It says nothing of
+/// the person or the place.
+pub(crate) fn run_name(real: &str, name: &str) -> String {
+    let key = super::key::key(format!("{real}\n{name}").as_bytes());
+    format!("legume-{}", &key[..12])
 }
 
 /// An array task: its array job and index.
@@ -159,11 +189,93 @@ impl Slurm {
     /// still in the queue (`slurm.json` names an array task the queue
     /// has, and no `exit.json` says it ended), which are adopted. A task
     /// done, or still queued, for another key is rekeyed; one still
-    /// queued is kept for [`Executor::cancel_rekeyed`]. The script is the
-    /// same size for any number of tasks: one `find` at the tasks' depth
+    /// queued is kept for [`Executor::cancel_rekeyed`].
+    fn resumed(&mut self) -> Result<Resumed> {
+        let (poll, files) = self.read_tasks()?;
+        let mut resumed = Resumed::default();
+        let mut watched = Vec::new();
+        for (i, t) in self.tasks.iter().enumerate() {
+            let f = files.get(&i);
+            let done = f
+                .and_then(|f| f.done.as_deref())
+                .and_then(|j| super::plan::done_key(j.as_bytes()));
+            if done.as_deref() == Some(t.key.as_str()) {
+                resumed.done.push(i);
+                continue;
+            }
+            let placed = placed(placement(f).as_ref(), &poll, t);
+            if done.is_some() || matches!(placed, Some((_, false))) {
+                resumed.rekeyed.push(i);
+            }
+            match placed {
+                Some((job, true)) => watched.push((i, job)),
+                Some((job, false)) => self.stale.push(job),
+                None => {}
+            }
+        }
+        for (i, job) in watched {
+            self.watch(i, job);
+            resumed.adopted.push(i);
+        }
+        self.pending = poll.pending;
+        self.cut = poll.cut;
+        Ok(resumed)
+    }
+
+    /// `script`, which starts with the lease's heartbeat, run: what it
+    /// printed, or [`super::lease::LeaseLost`] when the lease is gone.
+    fn beat(&self, script: &str) -> Result<String> {
+        let ran = self.shell.run(script)?;
+        if !ran.ok() {
+            bail!("polling Slurm: {}", ran.stderr.trim());
+        }
+        if ran.stdout.lines().any(|l| l == super::lease::LOST_MARK) {
+            return Err(super::lease::LeaseLost.into());
+        }
+        Ok(ran.stdout)
+    }
+
+    /// The plan's tasks.
+    pub(crate) fn tasks(&self) -> &[Task] {
+        &self.tasks
+    }
+
+    /// Where each task stands on the cluster, read as resume reads it, in
+    /// one shell call that changes nothing ([`Census`]).
+    pub(crate) fn census(&self) -> Result<Vec<Census>> {
+        let (poll, files) = self.read_tasks()?;
+        Ok(self
+            .tasks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let f = files.get(&i);
+                let done = f
+                    .and_then(|f| f.done.as_deref())
+                    .and_then(|j| super::plan::done_key(j.as_bytes()));
+                let p = placement(f);
+                match (done, placed(p.as_ref(), &poll, t)) {
+                    (Some(k), _) if k == t.key => Census::Done,
+                    (_, Some((job, true))) if poll.queued.contains(&job) => Census::Running,
+                    (_, Some((_, true))) => Census::Queued,
+                    (Some(_), _) | (_, Some((_, false))) => Census::Changed,
+                    // Placed under another key and gone from the queue:
+                    // of the spec as it was.
+                    _ if p.as_ref().is_some_and(|p| p.key != t.key) => Census::Changed,
+                    // Ended, or placed and gone from the queue without an
+                    // exit.json (its node failed, or it was cancelled).
+                    _ if f.is_some_and(|f| f.exit || f.slurm.is_some()) => Census::Ended,
+                    _ => Census::NotStarted,
+                }
+            })
+            .collect())
+    }
+
+    /// The queue, and the files of every task, read in one call: the
+    /// same size for any number of tasks, one `find` at the tasks' depth
     /// under their common folder, and one `awk` that prints each file
     /// found.
-    fn resumed(&mut self) -> Result<Resumed> {
+    fn read_tasks(&self) -> Result<(Poll, HashMap<usize, TaskFiles>)> {
         let root = common_folder(self.tasks.iter().map(|t| t.dir.as_path()))
             .context("a plan with no tasks")?;
         let depths = self.tasks.iter().map(|t| {
@@ -191,45 +303,7 @@ impl Slurm {
             );
         }
         let files = task_files(&ran.stdout, &self.tasks);
-        let mut resumed = Resumed::default();
-        let mut watched = Vec::new();
-        for (i, t) in self.tasks.iter().enumerate() {
-            let f = files.get(&i);
-            let done = f
-                .and_then(|f| f.done.as_deref())
-                .and_then(|j| super::plan::done_key(j.as_bytes()));
-            if done.as_deref() == Some(t.key.as_str()) {
-                resumed.done.push(i);
-                continue;
-            }
-            let placed = f
-                .filter(|f| !f.exit)
-                .and_then(|f| f.slurm.as_deref())
-                .and_then(|j| serde_json::from_str::<Placed>(j).ok())
-                .map(|p| {
-                    let job = Job {
-                        array_job: p.array_job_id,
-                        index: p.index,
-                    };
-                    (job, p.key == t.key)
-                })
-                .filter(|(j, _)| poll.may_be_queued(j));
-            if done.is_some() || matches!(placed, Some((_, false))) {
-                resumed.rekeyed.push(i);
-            }
-            match placed {
-                Some((job, true)) => watched.push((i, job)),
-                Some((job, false)) => self.stale.push(job),
-                None => {}
-            }
-        }
-        for (i, job) in watched {
-            self.watch(i, job);
-            resumed.adopted.push(i);
-        }
-        self.pending = poll.pending;
-        self.cut = poll.cut;
-        Ok(resumed)
+        Ok((poll, files))
     }
 
     /// The most tasks one array job takes: the cluster's MaxArraySize, read
@@ -427,6 +501,71 @@ fn common_folder<'a>(
         }
     }
     Some(common)
+}
+
+/// What a task's `slurm.json` (in its files `f`) says, when no
+/// `exit.json` says the task ended.
+fn placement(f: Option<&TaskFiles>) -> Option<Placed> {
+    f.filter(|f| !f.exit)
+        .and_then(|f| f.slurm.as_deref())
+        .and_then(|j| serde_json::from_str::<Placed>(j).ok())
+}
+
+/// The array task task `t`'s placement `p` ([`placement`]) names, when
+/// the queue has it, or may: with whether it was placed under the task's
+/// key.
+fn placed(p: Option<&Placed>, poll: &Poll, t: &Task) -> Option<(Job, bool)> {
+    p.map(|p| {
+        let job = Job {
+            array_job: p.array_job_id.clone(),
+            index: p.index,
+        };
+        (job, p.key == t.key)
+    })
+    .filter(|(j, _)| poll.may_be_queued(j))
+}
+
+/// Where a task stands on the cluster, as a status reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Census {
+    /// Its `done.json` has its key.
+    Done,
+    /// Its array task runs.
+    Running,
+    /// Its array task is pending.
+    Queued,
+    /// It ended (its `exit.json`), not done: failed, stopped or skipped;
+    /// or its array task left the queue without one.
+    Ended,
+    /// Done, or queued, under another key: the spec changed it since.
+    Changed,
+    /// No attempt of it is there or in the queue.
+    NotStarted,
+}
+
+impl Census {
+    /// Every state, in the order a status lists them: the order they are
+    /// declared in, so `state as usize` indexes it.
+    pub(crate) const ALL: [Census; 6] = [
+        Census::Done,
+        Census::Running,
+        Census::Queued,
+        Census::Ended,
+        Census::Changed,
+        Census::NotStarted,
+    ];
+
+    /// How a status heads it.
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Census::Done => "done",
+            Census::Running => "running",
+            Census::Queued => "queued",
+            Census::Ended => "failed",
+            Census::Changed => "changed",
+            Census::NotStarted => "not-started",
+        }
+    }
 }
 
 /// The `f <path> <text>` lines of a resume, by task: each task's
@@ -743,11 +882,16 @@ impl Executor for Slurm {
 
     fn poll(&mut self) -> Result<Vec<Ended>> {
         if self.running.is_empty() {
+            // Nothing to ask the queue: the heartbeat alone, if any.
+            if !self.site.heartbeat.is_empty() {
+                self.beat(&self.site.heartbeat)?;
+            }
             return Ok(Vec::new());
         }
-        // What is queued, then the exit.json of each task that may have
-        // one: every line one record.
-        let mut script = squeue_line(&self.site.run);
+        // The heartbeat, what is queued, then the exit.json of each task
+        // that may have one: every line one record.
+        let mut script = self.site.heartbeat.clone();
+        script.push_str(&squeue_line(&self.site.run));
         for (i, r) in &self.running {
             if self.pending.contains(&r.job) || self.fresh.contains(&r.job) {
                 continue;
@@ -759,11 +903,7 @@ impl Executor for Slurm {
             );
         }
         script.push_str("exit 0\n");
-        let ran = self.shell.run(&script)?;
-        if !ran.ok() {
-            bail!("polling Slurm: {}", ran.stderr.trim());
-        }
-        let poll = parse_poll(&ran.stdout);
+        let poll = parse_poll(&self.beat(&script)?);
         if poll.queue_ok {
             self.queued_arrays = Some(poll.arrays);
             self.pending = poll.pending;

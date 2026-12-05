@@ -4,7 +4,7 @@
 //! left the queue, at most its `%K` throttle at once (or holds it with `$FAKE_SLURM_HOLD`, or fails
 //! from submit `$FAKE_SLURM_FAIL_AT` on), `squeue` and `scancel` read and
 //! change the queue, `srun` and `ssh` run their command here (ssh drops
-//! call `$FAKE_SSH_FAIL_AT`).
+//! the first call whose script has `$FAKE_SSH_FAIL_ON` in it).
 
 use std::path::Path;
 
@@ -138,9 +138,14 @@ const SSH: &str = r#"#!/bin/bash
 # Stand-in ssh: options and the target are noted and dropped, and the
 # command runs here.
 echo "$*" >> "$FAKE_SLURM/ssh.log"
-# The connection drops on call $FAKE_SSH_FAIL_AT.
-n=$(( $(cat "$FAKE_SLURM/ssh.n" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE_SLURM/ssh.n"
-if [ "$n" = "${FAKE_SSH_FAIL_AT:-}" ]; then echo "Connection closed" >&2; exit 255; fi
+# The connection drops on the first call whose script has
+# $FAKE_SSH_FAIL_ON in it: a call chosen by what it does, not by its
+# place, which a call added before it would move.
+script=$(cat)
+if [ -n "${FAKE_SSH_FAIL_ON:-}" ] && [ ! -e "$FAKE_SLURM/ssh.failed" ] \
+  && printf '%s\n' "$script" | grep -qF -- "$FAKE_SSH_FAIL_ON"; then
+  touch "$FAKE_SLURM/ssh.failed"; echo "Connection closed" >&2; exit 255
+fi
 while [ $# -gt 0 ]; do
   case $1 in
     -o|-O) shift 2 ;;
@@ -148,7 +153,7 @@ while [ $# -gt 0 ]; do
     *) shift; break ;;
   esac
 done
-exec "$@"
+printf '%s\n' "$script" | "$@"
 "#;
 
 const SRUN: &str = r#"#!/bin/bash

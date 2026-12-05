@@ -134,7 +134,7 @@ const END: &str = "<!-- legume init: end -->";
 /// `legume init`'s usage.
 pub const USAGE: &str = "\
 legume init [--project DIR] [--claude] [--codex] [--cursor] [--vscode]
-            [--gemini] [--antigravity] [--opencode]
+            [--gemini] [--antigravity] [--opencode] [--new-id]
 
 Connect this project to the agents that run the legume tools. The `legume`
 server and each legume tool on the PATH that serves MCP are listed in each
@@ -155,12 +155,19 @@ as they are, and in AGENTS.md and CLAUDE.md only the legume section is
 rewritten. The project is marked (.legume/), so the legume server keeps its
 records in results/ whichever subfolder an agent starts in. Not your home
 folder or /: every folder under them would be the project. Nothing is
-installed.";
+installed.
+
+The mark holds the project's id (.legume/id), made once: it names the
+project's folder on a cluster, so the project opened at another path, a
+synced folder on another machine, finds its runs there. A copy of the
+project keeps the id; --new-id gives this one a new id, and with it a new
+folder on a cluster (legume benchmark adopt links an earlier one).";
 
 /// `legume init ...` on the command line. A command line it cannot run is
 /// refused with exit code 2 ([`crate::command::usage`]).
 pub fn main(args: &[String], out: &mut dyn Write) -> Result<()> {
     let mut project = None;
+    let mut new_id = false;
     let mut named: Vec<&str> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -175,6 +182,7 @@ pub fn main(args: &[String], out: &mut dyn Write) -> Result<()> {
                 writeln!(out, "{USAGE}")?;
                 return Ok(());
             }
+            "--new-id" => new_id = true,
             flag => match AGENTS.iter().find(|a| a.flag == flag) {
                 Some(a) => named.push(a.name),
                 None => return Err(usage(format!("unknown argument {flag}"))),
@@ -199,7 +207,16 @@ pub fn main(args: &[String], out: &mut dyn Write) -> Result<()> {
         .filter(|a| named.is_empty() || named.contains(&a.name))
         .collect();
     let (servers, left) = servers();
-    connect(&project, &agents, &servers, &left, out)
+    connect(&project, &agents, &servers, &left, new_id, out)?;
+    if new_id {
+        if let Some(id) = crate::project_id::id(&project)? {
+            writeln!(
+                out,
+                "New project id {id}: its runs on a cluster go to a new folder there"
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// The project connected to `agents`, with `servers` (and the tools `left`
@@ -209,6 +226,7 @@ fn connect(
     agents: &[&Agent],
     servers: &[(String, String)],
     left: &[&str],
+    new_id: bool,
     out: &mut dyn Write,
 ) -> Result<()> {
     writeln!(out, "Project: {}", project.display())?;
@@ -221,7 +239,7 @@ fn connect(
             left.join(", ")
         )?;
     }
-    mark(project)?;
+    mark(project, new_id)?;
     let mut failed = Vec::new();
     for a in agents {
         let saved = match save(project, a.file, a.format, servers) {
@@ -297,18 +315,30 @@ fn connect(
 }
 
 /// The project marked as one ([`crate::project::MARK`]): its servers find
-/// it from any subfolder an agent is started in.
-fn mark(project: &Path) -> Result<()> {
+/// it from any subfolder an agent is started in. Its id kept, or made; a
+/// new one in its place, `new_id`, readable or not.
+fn mark(project: &Path, new_id: bool) -> Result<()> {
     let dir = project.join(crate::project::MARK);
-    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-        return Ok(());
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        std::fs::create_dir(&dir).with_context(|| format!("making {}", dir.display()))?;
+        write_readme(&dir)?;
     }
-    std::fs::create_dir(&dir).with_context(|| format!("making {}", dir.display()))?;
+    if new_id {
+        crate::project_id::renew(project)?;
+    } else {
+        crate::project_id::ensure(project)?;
+    }
+    Ok(())
+}
+
+/// The mark's README.
+fn write_readme(dir: &Path) -> Result<()> {
     crate::project::write_fresh(
         &dir.join("README.md"),
         b"This folder marks the project for the legume tools (`legume init`): the\n\
           legume server keeps the project's records in results/ beside it,\n\
-          whichever subfolder an agent is started in.\n",
+          whichever subfolder an agent is started in. `id` names the project's\n\
+          folder on a cluster; `roots` lists the folders it was seen at.\n",
     )
 }
 
@@ -632,7 +662,12 @@ fn quiet(cmd: &mut std::process::Command) -> bool {
 /// `dir`, beside whatever the user keeps there: Claude Code ignores the
 /// file for git only when it writes the file itself.
 fn ignore_local(dir: &Path) -> Result<()> {
-    let name = CLAUDE_LOCAL.rsplit('/').next().unwrap_or(CLAUDE_LOCAL);
+    ignore_in(dir, CLAUDE_LOCAL.rsplit('/').next().unwrap_or(CLAUDE_LOCAL))
+}
+
+/// `name` listed in the `.gitignore` of folder `dir`, beside what else is
+/// there, when it is not already.
+pub(crate) fn ignore_in(dir: &Path, name: &str) -> Result<()> {
     let path = dir.join(".gitignore");
     let mut text = read_own_text(&path)?.unwrap_or_default();
     if text.lines().any(|l| l.trim() == name) {
@@ -979,7 +1014,14 @@ mod tests {
     fn init_claude(dir: &Path) -> (Result<()>, String) {
         let claude: Vec<&Agent> = AGENTS.iter().filter(|a| a.flag == "--claude").collect();
         let mut out = Vec::new();
-        let r = connect(dir, &claude, &named(&["legume", "senna"]), &[], &mut out);
+        let r = connect(
+            dir,
+            &claude,
+            &named(&["legume", "senna"]),
+            &[],
+            false,
+            &mut out,
+        );
         (r, String::from_utf8(out).unwrap())
     }
 
@@ -1246,9 +1288,18 @@ mod tests {
     #[test]
     fn the_project_is_marked_once() {
         let dir = tempfile::tempdir().unwrap();
-        mark(dir.path()).unwrap();
-        mark(dir.path()).unwrap();
+        mark(dir.path(), false).unwrap();
+        let id = crate::project_id::id(dir.path()).unwrap().unwrap();
+        mark(dir.path(), false).unwrap();
         assert!(dir.path().join(".legume/README.md").is_file());
+        assert_eq!(crate::project_id::id(dir.path()).unwrap(), Some(id.clone()));
+        // --new-id: a new one in its place, even over one that cannot be
+        // read (the refusal of which says to run it).
+        std::fs::write(dir.path().join(".legume/id"), "ID1\n").unwrap();
+        assert!(mark(dir.path(), false).is_err());
+        mark(dir.path(), true).unwrap();
+        let new = crate::project_id::id(dir.path()).unwrap().unwrap();
+        assert!(crate::project_id::is_id(&new) && new != id, "{new}");
     }
 
     #[test]

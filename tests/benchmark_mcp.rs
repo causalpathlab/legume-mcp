@@ -344,9 +344,20 @@ fn a_start_refuses_a_remote_it_does_not_know_with_how_to_add_it() {
         text.contains("legume benchmark run SPEC --on REMOTE2"),
         "{text}"
     );
+    // A take-over is of a lease on a cluster: refused without one.
+    let (text, error) = s.call(
+        "benchmark_start",
+        json!({ "spec": spec(), "take_over": true }),
+    );
+    assert!(error, "{text}");
+    assert!(text.contains("needs on"), "{text}");
     // Nothing went over ssh, and the spec was not kept.
     assert!(!w.root().join("state/ssh.log").exists());
     assert!(!w.project().join("specs-in/N1.json").exists());
+    assert!(!w
+        .project()
+        .join("results/benchmarks/N1/runner.json")
+        .exists());
 }
 
 /// `runner.json` in benchmark N1's folder, read, when it is there.

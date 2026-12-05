@@ -11,10 +11,14 @@ pub mod edit;
 #[cfg(feature = "tui")]
 pub mod edit_view;
 pub mod executor;
+#[cfg(unix)]
+pub mod folder;
 pub mod gather;
 #[cfg(unix)]
 pub mod install;
 pub mod key;
+#[cfg(unix)]
+pub(crate) mod lease;
 #[cfg(target_os = "linux")]
 pub mod local;
 pub mod machine;
@@ -87,6 +91,17 @@ legume benchmark stop NAME
 Stops benchmark NAME's runner in the background: its Slurm tasks are
 cancelled, as Ctrl-C would.
 
+legume benchmark status NAME [--on REMOTE]
+
+Where benchmark NAME stands: from its folder here, or with --on read on
+the cluster, changing nothing there (legume benchmark status --help).
+
+legume benchmark adopt --on REMOTE --from FOLDER
+
+Links FOLDER, the project's earlier folder on the cluster, under the
+project's own name there, so its runs resume from any machine (legume
+benchmark adopt --help).
+
 legume benchmark gather SPEC
 
 Gathers its scores: results.tsv, summary.tsv, paired.tsv (with compare)
@@ -140,12 +155,17 @@ pub fn main(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result
         Some("run") => run::main(&args[1..], out, err),
         #[cfg(unix)]
         Some("stop") => runner::stop_main(&args[1..], out),
+        #[cfg(unix)]
+        Some("status") => folder::status_main(&args[1..], out),
+        #[cfg(unix)]
+        Some("adopt") => folder::adopt_main(&args[1..], out),
         #[cfg(target_os = "linux")]
         Some("task") => wrapper::main(&args[1..], out, err),
         #[cfg(not(target_os = "linux"))]
         Some("task") => Err(usage("benchmark task runs on Linux only")),
         Some(other) => Err(usage(format!(
-            "unknown command {other}: benchmark has plan, run, stop, gather, install and task"
+            "unknown command {other}: benchmark has plan, run, stop, status, adopt, gather, \
+             install and task"
         ))),
     }
 }
